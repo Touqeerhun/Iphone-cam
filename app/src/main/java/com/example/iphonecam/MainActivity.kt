@@ -966,7 +966,7 @@ class ZoomDialView(context: Context) : View(context) {
             if (abs(th) > 0.62f) continue
             val px = cx + r * sin(th)
             val py = cy - r * cos(th)
-            val major = labeled.contains(v)
+            val major = labeled.any { it == v }
             canvas.save()
             canvas.rotate(Math.toDegrees(th.toDouble()).toFloat(), px, py)
             tickP.color = if (major) Color.WHITE else 0x99FFFFFF.toInt()
