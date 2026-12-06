@@ -39,6 +39,7 @@ import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.OrientationEventListener
 import android.view.ScaleGestureDetector
 import android.view.Surface
 import android.view.View
@@ -96,6 +97,10 @@ class MainActivity : ComponentActivity() {
     private val handler = Handler(Looper.getMainLooper())
     private val sound = MediaActionSound()
     private val ioExec = Executors.newSingleThreadExecutor()
+    private val dialTicks = floatArrayOf(
+        0.5f, 0.6f, 0.7f, 0.8f, 0.9f, 1f, 1.2f, 1.4f, 1.6f, 1.8f, 2f, 2.5f, 3f, 3.5f,
+        4f, 4.5f, 5f, 6f, 7f, 8f, 9f, 10f, 12f, 15f, 20f, 25f, 30f, 40f, 50f
+    )
 
     private lateinit var root: FrameLayout
     private lateinit var previewFrame: FrameLayout
@@ -118,6 +123,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var ratioBtn: TextView
     private lateinit var gridBtn: TextView
     private lateinit var filterBtn: TextView
+    private lateinit var setBtn: TextView
     private lateinit var videoLabel: TextView
     private lateinit var photoLabel: TextView
     private lateinit var squareLabel: TextView
@@ -125,6 +131,11 @@ class MainActivity : ComponentActivity() {
     private lateinit var viewImg: ImageView
     private lateinit var viewPlay: TextView
     private lateinit var viewCount: TextView
+    private lateinit var settingsPanel: FrameLayout
+    private lateinit var sndRow: TextView
+    private lateinit var mirRow: TextView
+    private lateinit var jpgRow: TextView
+    private lateinit var stabRow: TextView
     private val chips = ArrayList<Pair<TextView, Float>>()
     private val items = ArrayList<MediaItem>()
 
@@ -134,6 +145,8 @@ class MainActivity : ComponentActivity() {
     private var videoCapture: VideoCapture<Recorder>? = null
     private var recording: Recording? = null
     private var sensorManager: SensorManager? = null
+    private var orientationListener: OrientationEventListener? = null
+    private var devRotation = -1
     private var gx = 0f
     private var gy = 0f
     private var gz = 0f
@@ -146,6 +159,10 @@ class MainActivity : ComponentActivity() {
     private var aspectMode = 0
     private var filterMode = 0
     private var gridOn = false
+    private var soundOn = true
+    private var mirrorFront = true
+    private var jpegQ = 0
+    private var videoStab = false
     private var totalZoom = 1f
     private var lastUri: Uri? = null
     private var countToken = 0
@@ -156,6 +173,8 @@ class MainActivity : ComponentActivity() {
     private var pendingSaves = 0
     private var viewIndex = 0
     private var viewToken = 0
+    private var lastTickIdx = -1
+    private var lastTickTime = 0L
     private var zoomAnim: ValueAnimator? = null
 
     private val hideDial = Runnable {
@@ -250,11 +269,20 @@ class MainActivity : ComponentActivity() {
         sensorManager = sm
         val s = sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
         if (s != null) sm.registerListener(sensorListener, s, SensorManager.SENSOR_DELAY_UI)
+        if (orientationListener == null) {
+            orientationListener = object : OrientationEventListener(this) {
+                override fun onOrientationChanged(orientation: Int) {
+                    onDeviceOrientation(orientation)
+                }
+            }
+        }
+        orientationListener?.enable()
     }
 
     override fun onPause() {
         super.onPause()
         sensorManager?.unregisterListener(sensorListener)
+        orientationListener?.disable()
     }
 
     override fun onStop() {
@@ -271,7 +299,9 @@ class MainActivity : ComponentActivity() {
 
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
-        if (viewer.visibility == View.VISIBLE) {
+        if (settingsPanel.visibility == View.VISIBLE) {
+            closeSettings()
+        } else if (viewer.visibility == View.VISIBLE) {
             closeViewer()
         } else {
             super.onBackPressed()
@@ -279,13 +309,30 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        if (viewer.visibility != View.VISIBLE &&
+        if (viewer.visibility != View.VISIBLE && settingsPanel.visibility != View.VISIBLE &&
             (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)
         ) {
             if (event == null || event.repeatCount == 0) onShutter()
             return true
         }
         return super.onKeyDown(keyCode, event)
+    }
+
+    // ---------- device rotation (keeps photos and videos upright) ----------
+
+    private fun onDeviceOrientation(o: Int) {
+        if (o == OrientationEventListener.ORIENTATION_UNKNOWN) return
+        val r = when {
+            o >= 315 || o < 45 -> Surface.ROTATION_0
+            o < 135 -> Surface.ROTATION_270
+            o < 225 -> Surface.ROTATION_180
+            else -> Surface.ROTATION_90
+        }
+        if (r != devRotation) {
+            devRotation = r
+            imageCapture?.targetRotation = r
+            if (recording == null) videoCapture?.targetRotation = r
+        }
     }
 
     // ---------- helpers ----------
@@ -322,6 +369,12 @@ class MainActivity : ComponentActivity() {
         else String.format(Locale.US, "%.0fx", z)
 
     private fun effectiveAspect() = if (squareMode) 2 else aspectMode
+
+    private fun jpegValue() = when (jpegQ) {
+        1 -> 85
+        2 -> 70
+        else -> 95
+    }
 
     private fun qualityName() = when (videoQuality) {
         0 -> "HD"
@@ -387,6 +440,10 @@ class MainActivity : ComponentActivity() {
         videoQuality = sp.getInt("quality", 1).coerceIn(0, 2)
         filterMode = sp.getInt("filter", 0).coerceIn(0, 4)
         gridOn = sp.getBoolean("grid", false)
+        soundOn = sp.getBoolean("sound", true)
+        mirrorFront = sp.getBoolean("mirror", true)
+        jpegQ = sp.getInt("jpegq", 0).coerceIn(0, 2)
+        videoStab = sp.getBoolean("stab", false)
         val m = sp.getInt("mode", 1)
         videoMode = m == 0
         squareMode = m == 2
@@ -401,6 +458,10 @@ class MainActivity : ComponentActivity() {
             .putInt("quality", videoQuality)
             .putInt("filter", filterMode)
             .putBoolean("grid", gridOverlay.visibility == View.VISIBLE)
+            .putBoolean("sound", soundOn)
+            .putBoolean("mirror", mirrorFront)
+            .putInt("jpegq", jpegQ)
+            .putBoolean("stab", videoStab)
             .putInt("mode", m)
             .apply()
     }
@@ -500,16 +561,18 @@ class MainActivity : ComponentActivity() {
         top.orientation = LinearLayout.HORIZONTAL
         top.gravity = Gravity.CENTER_VERTICAL
         top.setBackgroundColor(0x99000000.toInt())
-        flashBtn = label("", 13f, true)
-        timerBtn = label("", 13f, true)
-        ratioBtn = label("", 13f, true)
-        filterBtn = label("", 13f, true)
-        gridBtn = label("GRID", 13f, true)
+        flashBtn = label("", 12f, true)
+        timerBtn = label("", 12f, true)
+        ratioBtn = label("", 12f, true)
+        filterBtn = label("", 12f, true)
+        gridBtn = label("GRID", 12f, true)
+        setBtn = label("⚙", 18f)
         top.addView(flashBtn, LinearLayout.LayoutParams(0, dp(48), 1f))
         top.addView(timerBtn, LinearLayout.LayoutParams(0, dp(48), 1f))
         top.addView(ratioBtn, LinearLayout.LayoutParams(0, dp(48), 1f))
         top.addView(filterBtn, LinearLayout.LayoutParams(0, dp(48), 1f))
         top.addView(gridBtn, LinearLayout.LayoutParams(0, dp(48), 1f))
+        top.addView(setBtn, LinearLayout.LayoutParams(0, dp(48), 1f))
         root.addView(top, FrameLayout.LayoutParams(match, wrap, Gravity.TOP))
 
         flashBtn.setOnClickListener {
@@ -555,6 +618,7 @@ class MainActivity : ComponentActivity() {
                 if (gridOverlay.visibility == View.VISIBLE) View.GONE else View.VISIBLE
             updateTopLabels()
         }
+        setBtn.setOnClickListener { openSettings() }
 
         // recording / burst badge
         recTimer = label("● 00:00", 14f, true)
@@ -705,6 +769,7 @@ class MainActivity : ComponentActivity() {
         root.addView(flashOverlay, FrameLayout.LayoutParams(match, match))
 
         buildViewer()
+        buildSettings()
 
         updateModeLabels()
         shutter.update(videoMode, false)
@@ -784,6 +849,92 @@ class MainActivity : ComponentActivity() {
         }
 
         root.addView(viewer, FrameLayout.LayoutParams(match, match))
+    }
+
+    private fun settingRow(): TextView {
+        val t = label("", 15f)
+        t.gravity = Gravity.START or Gravity.CENTER_VERTICAL
+        t.setPadding(dp(8), 0, dp(8), 0)
+        return t
+    }
+
+    private fun buildSettings() {
+        val match = ViewGroup.LayoutParams.MATCH_PARENT
+        val wrap = ViewGroup.LayoutParams.WRAP_CONTENT
+
+        settingsPanel = FrameLayout(this)
+        settingsPanel.setBackgroundColor(0xE6000000.toInt())
+        settingsPanel.visibility = View.GONE
+        settingsPanel.setOnClickListener { }
+
+        val box = LinearLayout(this)
+        box.orientation = LinearLayout.VERTICAL
+        box.setPadding(dp(20), dp(20), dp(20), dp(20))
+
+        val title = label("SETTINGS", 16f, true)
+        box.addView(title, LinearLayout.LayoutParams(match, dp(48)))
+
+        sndRow = settingRow()
+        mirRow = settingRow()
+        jpgRow = settingRow()
+        stabRow = settingRow()
+
+        sndRow.setOnClickListener {
+            soundOn = !soundOn
+            refreshSettings()
+            savePrefs()
+        }
+        mirRow.setOnClickListener {
+            mirrorFront = !mirrorFront
+            refreshSettings()
+            savePrefs()
+        }
+        jpgRow.setOnClickListener {
+            jpegQ = (jpegQ + 1) % 3
+            refreshSettings()
+            savePrefs()
+            if (recording == null && !videoMode) bindCamera()
+        }
+        stabRow.setOnClickListener {
+            videoStab = !videoStab
+            refreshSettings()
+            savePrefs()
+            if (recording == null && videoMode) bindCamera()
+        }
+
+        box.addView(sndRow, LinearLayout.LayoutParams(match, dp(52)))
+        box.addView(mirRow, LinearLayout.LayoutParams(match, dp(52)))
+        box.addView(jpgRow, LinearLayout.LayoutParams(match, dp(52)))
+        box.addView(stabRow, LinearLayout.LayoutParams(match, dp(52)))
+
+        val close = label("CLOSE", 15f, true)
+        close.setTextColor(yellow)
+        close.setOnClickListener { closeSettings() }
+        box.addView(close, LinearLayout.LayoutParams(match, dp(56)))
+
+        settingsPanel.addView(box, FrameLayout.LayoutParams(match, wrap, Gravity.CENTER))
+        root.addView(settingsPanel, FrameLayout.LayoutParams(match, match))
+        refreshSettings()
+    }
+
+    private fun refreshSettings() {
+        sndRow.text = "Shutter sound: " + (if (soundOn) "ON" else "OFF")
+        mirRow.text = "Selfie mirror: " + (if (mirrorFront) "ON" else "OFF")
+        jpgRow.text = "Photo quality: " + when (jpegQ) {
+            1 -> "MEDIUM"
+            2 -> "LOW (chhoti files)"
+            else -> "HIGH"
+        }
+        stabRow.text = "Video stabilization: " + (if (videoStab) "ON" else "OFF")
+    }
+
+    private fun openSettings() {
+        refreshSettings()
+        settingsPanel.visibility = View.VISIBLE
+    }
+
+    private fun closeSettings() {
+        settingsPanel.visibility = View.GONE
     }
 
     private fun frameRatio(): Float {
@@ -940,7 +1091,9 @@ class MainActivity : ComponentActivity() {
                     .setTargetAspectRatio(ar)
                     .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
                     .setFlashMode(flashConst())
+                    .setJpegQuality(jpegValue())
                     .build()
+                if (devRotation >= 0) ic.targetRotation = devRotation
                 val ratio = when (ea) {
                     1 -> Rational(9, 16)
                     2 -> Rational(1, 1)
@@ -972,7 +1125,18 @@ class MainActivity : ComponentActivity() {
                         )
                     )
                     .build()
-                val vc = VideoCapture.withOutput(recorder)
+                val vb = VideoCapture.Builder(recorder)
+                if (videoStab) {
+                    try {
+                        vb.javaClass
+                            .getMethod("setVideoStabilizationEnabled", java.lang.Boolean.TYPE)
+                            .invoke(vb, true)
+                    } catch (t: Throwable) {
+                        // this CameraX version has no stabilization switch
+                    }
+                }
+                val vc = vb.build()
+                if (devRotation >= 0) vc.targetRotation = devRotation
                 videoCapture = vc
                 imageCapture = null
                 camera = p.bindToLifecycle(this, selector, preview, vc)
@@ -984,8 +1148,16 @@ class MainActivity : ComponentActivity() {
             setZoom(totalZoom)
             true
         } catch (e: Exception) {
-            toast("Camera start nahi hua")
-            false
+            if (videoMode && videoStab) {
+                videoStab = false
+                savePrefs()
+                refreshSettings()
+                toast("Is phone par stabilization nahi chala, band kar di")
+                bindCamera()
+            } else {
+                toast("Camera start nahi hua")
+                false
+            }
         }
     }
 
@@ -1058,15 +1230,39 @@ class MainActivity : ComponentActivity() {
         a.start()
     }
 
+    private fun tickIndex(z: Float): Int {
+        var n = 0
+        for (t in dialTicks) if (z >= t) n++
+        return n
+    }
+
+    private fun tickHaptic() {
+        val idx = tickIndex(totalZoom)
+        if (lastTickIdx == -1) {
+            lastTickIdx = idx
+            return
+        }
+        if (idx != lastTickIdx) {
+            lastTickIdx = idx
+            val now = System.currentTimeMillis()
+            if (now - lastTickTime > 35) {
+                lastTickTime = now
+                zoomDial.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            }
+        }
+    }
+
     private fun dialDrag(dx: Float) {
         zoomAnim?.cancel()
         setZoom(totalZoom * exp(-dx / zoomDial.pxPerLog()))
+        tickHaptic()
     }
 
     private fun showDial() {
         handler.removeCallbacks(hideDial)
         zoomDial.zoom = totalZoom
         zoomDial.visibility = View.VISIBLE
+        lastTickIdx = tickIndex(totalZoom)
         zoomDial.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
     }
 
@@ -1245,7 +1441,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun capture(ic: ImageCapture, flashed: Boolean, burst: Boolean) {
-        sound.play(MediaActionSound.SHUTTER_CLICK)
+        if (soundOn) sound.play(MediaActionSound.SHUTTER_CLICK)
         val cv = ContentValues()
         cv.put(MediaStore.MediaColumns.DISPLAY_NAME, "IMG_" + stamp() + "_" + burstCount)
         cv.put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
@@ -1253,7 +1449,7 @@ class MainActivity : ComponentActivity() {
             cv.put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/IPhoneCam")
         }
         val md = ImageCapture.Metadata()
-        md.isReversedHorizontal = lensFacing == CameraSelector.LENS_FACING_FRONT
+        md.isReversedHorizontal = lensFacing == CameraSelector.LENS_FACING_FRONT && mirrorFront
         val opts = ImageCapture.OutputFileOptions.Builder(
             contentResolver, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv
         ).setMetadata(md).build()
@@ -1392,7 +1588,7 @@ class MainActivity : ComponentActivity() {
                 bmp = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
             }
             val bos = ByteArrayOutputStream()
-            bmp.compress(Bitmap.CompressFormat.JPEG, 95, bos)
+            bmp.compress(Bitmap.CompressFormat.JPEG, jpegValue(), bos)
             val bytes = bos.toByteArray()
             contentResolver.openOutputStream(uri, "wt")?.use { it.write(bytes) }
         } catch (e: Throwable) {
@@ -1402,12 +1598,12 @@ class MainActivity : ComponentActivity() {
 
     private fun showThumb(uri: Uri) {
         try {
-            val o = BitmapFactory.Options()
-            o.inSampleSize = 8
-            val bmp = contentResolver.openInputStream(uri)?.use {
-                BitmapFactory.decodeStream(it, null, o)
+            ioExec.execute {
+                val b = decodeForView(uri, 256)
+                runOnUiThread {
+                    if (b != null) thumb.setImageBitmap(b)
+                }
             }
-            if (bmp != null) thumb.setImageBitmap(bmp)
         } catch (e: Throwable) {
             // ignore
         }
@@ -1643,6 +1839,7 @@ class MainActivity : ComponentActivity() {
             cur.stop()
             return
         }
+        if (devRotation >= 0) vc.targetRotation = devRotation
         val cv = ContentValues()
         cv.put(MediaStore.MediaColumns.DISPLAY_NAME, "VID_" + stamp())
         cv.put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
@@ -1661,7 +1858,7 @@ class MainActivity : ComponentActivity() {
         recording = pending.start(ContextCompat.getMainExecutor(this)) { ev ->
             when (ev) {
                 is VideoRecordEvent.Start -> {
-                    sound.play(MediaActionSound.START_VIDEO_RECORDING)
+                    if (soundOn) sound.play(MediaActionSound.START_VIDEO_RECORDING)
                     paused = false
                     shutter.update(true, true)
                     flipBtn.text = "⏸"
@@ -1681,7 +1878,7 @@ class MainActivity : ComponentActivity() {
                     recTimer.text = String.format(Locale.US, "● %02d:%02d", s / 60, s % 60)
                 }
                 is VideoRecordEvent.Finalize -> {
-                    sound.play(MediaActionSound.STOP_VIDEO_RECORDING)
+                    if (soundOn) sound.play(MediaActionSound.STOP_VIDEO_RECORDING)
                     recording = null
                     paused = false
                     flipBtn.text = "↻"
@@ -1690,7 +1887,18 @@ class MainActivity : ComponentActivity() {
                     if (ev.hasError()) {
                         toast("Video save nahi hui")
                     } else {
-                        lastUri = ev.outputResults.outputUri
+                        val vu = ev.outputResults.outputUri
+                        lastUri = vu
+                        try {
+                            ioExec.execute {
+                                val b = videoFrame(vu)
+                                runOnUiThread {
+                                    if (b != null) thumb.setImageBitmap(b)
+                                }
+                            }
+                        } catch (e: Throwable) {
+                            // ignore
+                        }
                     }
                 }
                 else -> {}
