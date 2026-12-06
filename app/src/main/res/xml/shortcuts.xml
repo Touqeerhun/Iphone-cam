@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="photo"
+        android:enabled="true"
+        android:shortcutShortLabel="@string/sc_photo">
+        <intent
+            android:action="com.example.iphonecam.PHOTO"
+            android:targetClass="com.example.iphonecam.MainActivity"
+            android:targetPackage="com.example.iphonecam" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="video"
+        android:enabled="true"
+        android:shortcutShortLabel="@string/sc_video">
+        <intent
+            android:action="com.example.iphonecam.VIDEO"
+            android:targetClass="com.example.iphonecam.MainActivity"
+            android:targetPackage="com.example.iphonecam" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="selfie"
+        android:enabled="true"
+        android:shortcutShortLabel="@string/sc_selfie">
+        <intent
+            android:action="com.example.iphonecam.SELFIE"
+            android:targetClass="com.example.iphonecam.MainActivity"
+            android:targetPackage="com.example.iphonecam" />
+    </shortcut>
+</shortcuts>
