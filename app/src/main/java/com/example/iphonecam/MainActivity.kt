@@ -17,6 +17,10 @@ import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.media.MediaActionSound
 import android.net.Uri
 import android.os.Build
@@ -31,7 +35,6 @@ import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.MotionEvent
-import android.view.OrientationEventListener
 import android.view.ScaleGestureDetector
 import android.view.Surface
 import android.view.View
@@ -68,7 +71,9 @@ import androidx.core.content.ContextCompat
 import androidx.exifinterface.media.ExifInterface
 import java.text.SimpleDateFormat
 import java.util.Locale
+import java.util.concurrent.Executors
 import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.ln
@@ -82,6 +87,7 @@ class MainActivity : ComponentActivity() {
     private val maxZoom = 50f
     private val handler = Handler(Looper.getMainLooper())
     private val sound = MediaActionSound()
+    private val ioExec = Executors.newSingleThreadExecutor()
 
     private lateinit var root: FrameLayout
     private lateinit var previewFrame: FrameLayout
@@ -113,7 +119,10 @@ class MainActivity : ComponentActivity() {
     private var imageCapture: ImageCapture? = null
     private var videoCapture: VideoCapture<Recorder>? = null
     private var recording: Recording? = null
-    private var orientationListener: OrientationEventListener? = null
+    private var sensorManager: SensorManager? = null
+    private var gx = 0f
+    private var gy = 0f
+    private var gz = 0f
     private var lensFacing = CameraSelector.LENS_FACING_BACK
     private var videoMode = false
     private var squareMode = false
@@ -129,6 +138,7 @@ class MainActivity : ComponentActivity() {
     private var paused = false
     private var bursting = false
     private var burstCount = 0
+    private var pendingSaves = 0
     private var zoomAnim: ValueAnimator? = null
 
     private val hideDial = Runnable {
@@ -136,6 +146,35 @@ class MainActivity : ComponentActivity() {
     }
     private val hideExposure = Runnable {
         expView.visibility = View.GONE
+    }
+
+    private val burstTick: Runnable = object : Runnable {
+        override fun run() {
+            if (!bursting) return
+            val ic = imageCapture
+            if (ic == null || burstCount >= 60) {
+                stopBurst()
+                return
+            }
+            if (pendingSaves < 3) {
+                burstCount++
+                recTimer.text = "● BURST $burstCount"
+                recTimer.visibility = View.VISIBLE
+                capture(ic, false, true)
+            }
+            handler.postDelayed(this, 70)
+        }
+    }
+
+    private val sensorListener = object : SensorEventListener {
+        override fun onSensorChanged(e: SensorEvent) {
+            gx = 0.8f * gx + 0.2f * e.values[0]
+            gy = 0.8f * gy + 0.2f * e.values[1]
+            gz = 0.8f * gz + 0.2f * e.values[2]
+            updateTilt()
+        }
+
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
     }
 
     private val permLauncher = registerForActivityResult(
@@ -183,19 +222,15 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (orientationListener == null) {
-            orientationListener = object : OrientationEventListener(this) {
-                override fun onOrientationChanged(orientation: Int) {
-                    updateTilt(orientation)
-                }
-            }
-        }
-        orientationListener?.enable()
+        val sm = getSystemService(Context.SENSOR_SERVICE) as SensorManager
+        sensorManager = sm
+        val s = sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+        if (s != null) sm.registerListener(sensorListener, s, SensorManager.SENSOR_DELAY_UI)
     }
 
     override fun onPause() {
         super.onPause()
-        orientationListener?.disable()
+        sensorManager?.unregisterListener(sensorListener)
     }
 
     override fun onStop() {
@@ -207,6 +242,7 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         super.onDestroy()
         sound.release()
+        ioExec.shutdown()
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
@@ -602,22 +638,34 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun updateTilt(o: Int) {
+    private fun updateTilt() {
         if (gridOverlay.visibility != View.VISIBLE) return
-        if (o == OrientationEventListener.ORIENTATION_UNKNOWN) {
+        val rot = previewView.display?.rotation ?: Surface.ROTATION_0
+        val sx: Float
+        val sy: Float
+        when (rot) {
+            Surface.ROTATION_90 -> {
+                sx = -gy
+                sy = gx
+            }
+            Surface.ROTATION_180 -> {
+                sx = -gx
+                sy = -gy
+            }
+            Surface.ROTATION_270 -> {
+                sx = gy
+                sy = -gx
+            }
+            else -> {
+                sx = gx
+                sy = gy
+            }
+        }
+        if (abs(gz) > 8.5f) {
             gridOverlay.tilt = Float.NaN
             return
         }
-        val rot = previewView.display?.rotation ?: Surface.ROTATION_0
-        val baseline = when (rot) {
-            Surface.ROTATION_90 -> 270
-            Surface.ROTATION_180 -> 180
-            Surface.ROTATION_270 -> 90
-            else -> 0
-        }
-        var dev = ((o - baseline) % 360 + 360) % 360
-        if (dev > 180) dev -= 360
-        gridOverlay.tilt = dev.toFloat()
+        gridOverlay.tilt = Math.toDegrees(atan2(sx, sy).toDouble()).toFloat()
     }
 
     private fun updateModeLabels() {
@@ -977,9 +1025,9 @@ class MainActivity : ComponentActivity() {
         val ic = imageCapture ?: return
         if (lensFacing == CameraSelector.LENS_FACING_FRONT && flashMode != 0) {
             screenFlash(true)
-            handler.postDelayed({ capture(ic, true, null) }, 350)
+            handler.postDelayed({ capture(ic, true, false) }, 350)
         } else {
-            capture(ic, false, null)
+            capture(ic, false, false)
         }
     }
 
@@ -988,29 +1036,20 @@ class MainActivity : ComponentActivity() {
         bursting = true
         burstCount = 0
         shutter.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-        burstNext()
-    }
-
-    private fun burstNext() {
-        val ic = imageCapture
-        if (!bursting || ic == null || burstCount >= 30) {
-            stopBurst()
-            return
-        }
-        burstCount++
-        recTimer.text = "● BURST $burstCount"
-        recTimer.visibility = View.VISIBLE
-        capture(ic, false) { burstNext() }
+        handler.post(burstTick)
     }
 
     private fun stopBurst() {
         if (!bursting) return
         bursting = false
+        handler.removeCallbacks(burstTick)
         recTimer.visibility = View.GONE
         toast("$burstCount photos")
+        val u = lastUri
+        if (pendingSaves <= 0 && u != null) showThumb(u)
     }
 
-    private fun capture(ic: ImageCapture, flashed: Boolean, onDone: (() -> Unit)?) {
+    private fun capture(ic: ImageCapture, flashed: Boolean, burst: Boolean) {
         sound.play(MediaActionSound.SHUTTER_CLICK)
         val cv = ContentValues()
         cv.put(MediaStore.MediaColumns.DISPLAY_NAME, "IMG_" + stamp() + "_" + burstCount)
@@ -1024,34 +1063,43 @@ class MainActivity : ComponentActivity() {
             contentResolver, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv
         ).setMetadata(md).build()
         val extra = previewView.scaleX
+        pendingSaves++
         try {
             ic.takePicture(
                 opts,
                 ContextCompat.getMainExecutor(this),
                 object : ImageCapture.OnImageSavedCallback {
                     override fun onImageSaved(r: ImageCapture.OutputFileResults) {
+                        pendingSaves--
                         if (flashed) screenFlash(false)
                         val uri = r.savedUri
                         if (uri != null) {
                             lastUri = uri
-                            Thread {
+                            ioExec.execute {
                                 if (extra > 1.01f) cropSaved(uri, extra)
-                                runOnUiThread { showThumb(uri) }
-                            }.start()
+                                if (!burst) runOnUiThread { showThumb(uri) }
+                            }
                         }
-                        onDone?.invoke()
+                        if (burst && !bursting && pendingSaves <= 0) {
+                            val u = lastUri
+                            if (u != null) {
+                                ioExec.execute { runOnUiThread { showThumb(u) } }
+                            }
+                        }
                     }
 
                     override fun onError(exception: ImageCaptureException) {
+                        pendingSaves--
                         if (flashed) screenFlash(false)
-                        stopBurst()
+                        if (burst) stopBurst()
                         toast("Photo save nahi hui")
                     }
                 }
             )
         } catch (e: Exception) {
+            pendingSaves--
             if (flashed) screenFlash(false)
-            stopBurst()
+            if (burst) stopBurst()
         }
     }
 
@@ -1206,8 +1254,10 @@ class MainActivity : ComponentActivity() {
 }
 
 class GridOverlay(context: Context) : View(context) {
+    private val d = resources.displayMetrics.density
     private val p = Paint(Paint.ANTI_ALIAS_FLAG)
     private val lineP = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val refP = Paint(Paint.ANTI_ALIAS_FLAG)
 
     var tilt = Float.NaN
         set(v) {
@@ -1218,8 +1268,11 @@ class GridOverlay(context: Context) : View(context) {
     init {
         p.color = 0x66FFFFFF
         p.strokeWidth = 2f
-        lineP.strokeWidth = 4f
+        lineP.strokeWidth = 3f * d
         lineP.strokeCap = Paint.Cap.ROUND
+        refP.strokeWidth = 2f * d
+        refP.strokeCap = Paint.Cap.ROUND
+        refP.color = 0x99FFFFFF.toInt()
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -1233,11 +1286,13 @@ class GridOverlay(context: Context) : View(context) {
         if (!t.isNaN() && abs(t) < 35f) {
             val cx = w / 2f
             val cy = h / 2f
-            val half = w * 0.12f
+            val half = w * 0.14f
             val level = abs(t) < 2f
-            lineP.color = if (level) 0xFFFFD60A.toInt() else 0xCCFFFFFF.toInt()
+            canvas.drawLine(cx - half - 28f * d, cy, cx - half - 10f * d, cy, refP)
+            canvas.drawLine(cx + half + 10f * d, cy, cx + half + 28f * d, cy, refP)
+            lineP.color = if (level) 0xFFFFD60A.toInt() else 0xEEFFFFFF.toInt()
             canvas.save()
-            canvas.rotate(if (level) 0f else -t, cx, cy)
+            canvas.rotate(if (level) 0f else t, cx, cy)
             canvas.drawLine(cx - half, cy, cx + half, cy, lineP)
             canvas.restore()
         }
