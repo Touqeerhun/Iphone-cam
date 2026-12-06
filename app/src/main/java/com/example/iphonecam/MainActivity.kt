@@ -24,12 +24,14 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
+import android.provider.Settings
 import android.util.Rational
 import android.view.GestureDetector
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.OrientationEventListener
 import android.view.ScaleGestureDetector
 import android.view.Surface
 import android.view.View
@@ -96,6 +98,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var flashOverlay: View
     private lateinit var shutter: ShutterView
     private lateinit var thumb: ImageView
+    private lateinit var flipBtn: TextView
     private lateinit var flashBtn: TextView
     private lateinit var timerBtn: TextView
     private lateinit var ratioBtn: TextView
@@ -110,6 +113,7 @@ class MainActivity : ComponentActivity() {
     private var imageCapture: ImageCapture? = null
     private var videoCapture: VideoCapture<Recorder>? = null
     private var recording: Recording? = null
+    private var orientationListener: OrientationEventListener? = null
     private var lensFacing = CameraSelector.LENS_FACING_BACK
     private var videoMode = false
     private var squareMode = false
@@ -117,10 +121,14 @@ class MainActivity : ComponentActivity() {
     private var flashMode = 0
     private var timerSecs = 0
     private var aspectMode = 0
+    private var gridOn = false
     private var totalZoom = 1f
     private var lastUri: Uri? = null
     private var countToken = 0
     private var dialTouching = false
+    private var paused = false
+    private var bursting = false
+    private var burstCount = 0
     private var zoomAnim: ValueAnimator? = null
 
     private val hideDial = Runnable {
@@ -136,7 +144,17 @@ class MainActivity : ComponentActivity() {
         if (hasCameraPermission()) {
             startCamera()
         } else {
-            Toast.makeText(this, "Camera permission chahiye", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Settings mein Camera permission allow karo", Toast.LENGTH_LONG).show()
+            try {
+                startActivity(
+                    Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.fromParts("package", packageName, null)
+                    )
+                )
+            } catch (e: Exception) {
+                // ignore
+            }
             finish()
         }
     }
@@ -149,6 +167,7 @@ class MainActivity : ComponentActivity() {
         sound.load(MediaActionSound.SHUTTER_CLICK)
         sound.load(MediaActionSound.START_VIDEO_RECORDING)
         sound.load(MediaActionSound.STOP_VIDEO_RECORDING)
+        loadPrefs()
         buildUi()
         setContentView(root)
         if (hasCameraPermission()) {
@@ -162,8 +181,26 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (orientationListener == null) {
+            orientationListener = object : OrientationEventListener(this) {
+                override fun onOrientationChanged(orientation: Int) {
+                    updateTilt(orientation)
+                }
+            }
+        }
+        orientationListener?.enable()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        orientationListener?.disable()
+    }
+
     override fun onStop() {
         super.onStop()
+        stopBurst()
         recording?.stop()
     }
 
@@ -221,6 +258,33 @@ class MainActivity : ComponentActivity() {
         else -> "FHD"
     }
 
+    // ---------- saved settings ----------
+
+    private fun loadPrefs() {
+        val sp = getSharedPreferences("cam", Context.MODE_PRIVATE)
+        flashMode = sp.getInt("flash", 0).coerceIn(0, 2)
+        val t = sp.getInt("timer", 0)
+        timerSecs = if (t == 3 || t == 10) t else 0
+        aspectMode = sp.getInt("aspect", 0).coerceIn(0, 2)
+        videoQuality = sp.getInt("quality", 1).coerceIn(0, 2)
+        gridOn = sp.getBoolean("grid", false)
+        val m = sp.getInt("mode", 1)
+        videoMode = m == 0
+        squareMode = m == 2
+    }
+
+    private fun savePrefs() {
+        val m = if (videoMode) 0 else if (squareMode) 2 else 1
+        getSharedPreferences("cam", Context.MODE_PRIVATE).edit()
+            .putInt("flash", flashMode)
+            .putInt("timer", timerSecs)
+            .putInt("aspect", aspectMode)
+            .putInt("quality", videoQuality)
+            .putBoolean("grid", gridOverlay.visibility == View.VISIBLE)
+            .putInt("mode", m)
+            .apply()
+    }
+
     // ---------- UI ----------
 
     private fun buildUi() {
@@ -230,7 +294,6 @@ class MainActivity : ComponentActivity() {
         root = FrameLayout(this)
         root.setBackgroundColor(Color.BLACK)
 
-        // fixed-ratio frame: digital zoom only scales the picture inside it
         previewFrame = FrameLayout(this)
         previewFrame.clipChildren = true
         previewView = PreviewView(this)
@@ -269,7 +332,7 @@ class MainActivity : ComponentActivity() {
         }
 
         gridOverlay = GridOverlay(this)
-        gridOverlay.visibility = View.GONE
+        gridOverlay.visibility = if (gridOn) View.VISIBLE else View.GONE
         previewFrame.addView(gridOverlay, FrameLayout.LayoutParams(match, match))
 
         root.addView(previewFrame, FrameLayout.LayoutParams(match, match, Gravity.CENTER))
@@ -342,7 +405,7 @@ class MainActivity : ComponentActivity() {
             updateTopLabels()
         }
 
-        // recording timer
+        // recording / burst badge
         recTimer = label("● 00:00", 14f, true)
         recTimer.setBackgroundColor(0xCCFF3B30.toInt())
         recTimer.setPadding(dp(12), dp(4), dp(12), dp(4))
@@ -413,14 +476,44 @@ class MainActivity : ComponentActivity() {
         )
 
         shutter = ShutterView(this)
-        shutter.setOnClickListener { onShutter() }
+        shutter.setOnTouchListener(object : View.OnTouchListener {
+            var burstFired = false
+            val longRun = Runnable {
+                burstFired = true
+                startBurst()
+            }
+
+            override fun onTouch(v: View, ev: MotionEvent): Boolean {
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        burstFired = false
+                        if (!videoMode && timerSecs == 0 &&
+                            countdownText.visibility != View.VISIBLE
+                        ) {
+                            handler.postDelayed(longRun, 450)
+                        }
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        handler.removeCallbacks(longRun)
+                        if (burstFired) stopBurst() else onShutter()
+                    }
+                    MotionEvent.ACTION_CANCEL -> {
+                        handler.removeCallbacks(longRun)
+                        if (burstFired) stopBurst()
+                    }
+                }
+                return true
+            }
+        })
 
         val rightBox = FrameLayout(this)
-        val flip = label("↻", 24f)
-        flip.background = circleBg(0x66333333)
-        flip.setOnClickListener { flipCamera() }
+        flipBtn = label("↻", 24f)
+        flipBtn.background = circleBg(0x66333333)
+        flipBtn.setOnClickListener {
+            if (recording != null) togglePause() else flipCamera()
+        }
         rightBox.addView(
-            flip,
+            flipBtn,
             FrameLayout.LayoutParams(dp(48), dp(48), Gravity.END or Gravity.CENTER_VERTICAL)
         )
 
@@ -460,7 +553,8 @@ class MainActivity : ComponentActivity() {
         flashOverlay.visibility = View.GONE
         root.addView(flashOverlay, FrameLayout.LayoutParams(match, match))
 
-        photoLabel.setTextColor(yellow)
+        updateModeLabels()
+        shutter.update(videoMode, false)
         updateTopLabels()
         updateChips()
     }
@@ -508,6 +602,30 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun updateTilt(o: Int) {
+        if (gridOverlay.visibility != View.VISIBLE) return
+        if (o == OrientationEventListener.ORIENTATION_UNKNOWN) {
+            gridOverlay.tilt = Float.NaN
+            return
+        }
+        val rot = previewView.display?.rotation ?: Surface.ROTATION_0
+        val baseline = when (rot) {
+            Surface.ROTATION_90 -> 270
+            Surface.ROTATION_180 -> 180
+            Surface.ROTATION_270 -> 90
+            else -> 0
+        }
+        var dev = ((o - baseline) % 360 + 360) % 360
+        if (dev > 180) dev -= 360
+        gridOverlay.tilt = dev.toFloat()
+    }
+
+    private fun updateModeLabels() {
+        videoLabel.setTextColor(if (videoMode) yellow else Color.WHITE)
+        photoLabel.setTextColor(if (!videoMode && !squareMode) yellow else Color.WHITE)
+        squareLabel.setTextColor(if (squareMode) yellow else Color.WHITE)
+    }
+
     private fun updateTopLabels() {
         flashBtn.text = when (flashMode) {
             1 -> "⚡ AUTO"
@@ -531,6 +649,7 @@ class MainActivity : ComponentActivity() {
             ratioBtn.setTextColor(if (!squareMode && aspectMode != 0) yellow else Color.WHITE)
         }
         gridBtn.setTextColor(if (gridOverlay.visibility == View.VISIBLE) yellow else Color.WHITE)
+        savePrefs()
     }
 
     private fun flashConst() = when (flashMode) {
@@ -540,15 +659,13 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun setMode(m: Int) {
-        if (recording != null) return
+        if (recording != null || bursting) return
         val v = m == 0
         val s = m == 2
         if (v == videoMode && s == squareMode) return
         videoMode = v
         squareMode = s
-        videoLabel.setTextColor(if (m == 0) yellow else Color.WHITE)
-        photoLabel.setTextColor(if (m == 1) yellow else Color.WHITE)
-        squareLabel.setTextColor(if (m == 2) yellow else Color.WHITE)
+        updateModeLabels()
         shutter.update(v, false)
         updateTopLabels()
         applyFrame()
@@ -630,7 +747,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun flipCamera() {
-        if (recording != null) return
+        if (recording != null || bursting) return
         val old = lensFacing
         lensFacing = if (old == CameraSelector.LENS_FACING_BACK)
             CameraSelector.LENS_FACING_FRONT else CameraSelector.LENS_FACING_BACK
@@ -641,6 +758,11 @@ class MainActivity : ComponentActivity() {
             lensFacing = old
             bindCamera()
         }
+    }
+
+    private fun togglePause() {
+        val r = recording ?: return
+        if (paused) r.resume() else r.pause()
     }
 
     // ---------- zoom ----------
@@ -808,7 +930,7 @@ class MainActivity : ComponentActivity() {
         cam.cameraControl.setExposureCompensationIndex(idx)
     }
 
-    // ---------- shutter / photo / video ----------
+    // ---------- shutter / photo / burst / video ----------
 
     private fun onShutter() {
         shutter.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
@@ -855,16 +977,43 @@ class MainActivity : ComponentActivity() {
         val ic = imageCapture ?: return
         if (lensFacing == CameraSelector.LENS_FACING_FRONT && flashMode != 0) {
             screenFlash(true)
-            handler.postDelayed({ capture(ic, true) }, 350)
+            handler.postDelayed({ capture(ic, true, null) }, 350)
         } else {
-            capture(ic, false)
+            capture(ic, false, null)
         }
     }
 
-    private fun capture(ic: ImageCapture, flashed: Boolean) {
+    private fun startBurst() {
+        if (videoMode || imageCapture == null || bursting) return
+        bursting = true
+        burstCount = 0
+        shutter.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        burstNext()
+    }
+
+    private fun burstNext() {
+        val ic = imageCapture
+        if (!bursting || ic == null || burstCount >= 30) {
+            stopBurst()
+            return
+        }
+        burstCount++
+        recTimer.text = "● BURST $burstCount"
+        recTimer.visibility = View.VISIBLE
+        capture(ic, false) { burstNext() }
+    }
+
+    private fun stopBurst() {
+        if (!bursting) return
+        bursting = false
+        recTimer.visibility = View.GONE
+        toast("$burstCount photos")
+    }
+
+    private fun capture(ic: ImageCapture, flashed: Boolean, onDone: (() -> Unit)?) {
         sound.play(MediaActionSound.SHUTTER_CLICK)
         val cv = ContentValues()
-        cv.put(MediaStore.MediaColumns.DISPLAY_NAME, "IMG_" + stamp())
+        cv.put(MediaStore.MediaColumns.DISPLAY_NAME, "IMG_" + stamp() + "_" + burstCount)
         cv.put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
         if (Build.VERSION.SDK_INT >= 29) {
             cv.put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/IPhoneCam")
@@ -882,22 +1031,27 @@ class MainActivity : ComponentActivity() {
                 object : ImageCapture.OnImageSavedCallback {
                     override fun onImageSaved(r: ImageCapture.OutputFileResults) {
                         if (flashed) screenFlash(false)
-                        val uri = r.savedUri ?: return
-                        lastUri = uri
-                        Thread {
-                            if (extra > 1.01f) cropSaved(uri, extra)
-                            runOnUiThread { showThumb(uri) }
-                        }.start()
+                        val uri = r.savedUri
+                        if (uri != null) {
+                            lastUri = uri
+                            Thread {
+                                if (extra > 1.01f) cropSaved(uri, extra)
+                                runOnUiThread { showThumb(uri) }
+                            }.start()
+                        }
+                        onDone?.invoke()
                     }
 
                     override fun onError(exception: ImageCaptureException) {
                         if (flashed) screenFlash(false)
+                        stopBurst()
                         toast("Photo save nahi hui")
                     }
                 }
             )
         } catch (e: Exception) {
             if (flashed) screenFlash(false)
+            stopBurst()
         }
     }
 
@@ -1014,9 +1168,19 @@ class MainActivity : ComponentActivity() {
             when (ev) {
                 is VideoRecordEvent.Start -> {
                     sound.play(MediaActionSound.START_VIDEO_RECORDING)
+                    paused = false
                     shutter.update(true, true)
+                    flipBtn.text = "⏸"
                     recTimer.text = "● 00:00"
                     recTimer.visibility = View.VISIBLE
+                }
+                is VideoRecordEvent.Pause -> {
+                    paused = true
+                    flipBtn.text = "▶"
+                }
+                is VideoRecordEvent.Resume -> {
+                    paused = false
+                    flipBtn.text = "⏸"
                 }
                 is VideoRecordEvent.Status -> {
                     val s = (ev.recordingStats.recordedDurationNanos / 1_000_000_000L).toInt()
@@ -1025,6 +1189,8 @@ class MainActivity : ComponentActivity() {
                 is VideoRecordEvent.Finalize -> {
                     sound.play(MediaActionSound.STOP_VIDEO_RECORDING)
                     recording = null
+                    paused = false
+                    flipBtn.text = "↻"
                     recTimer.visibility = View.GONE
                     shutter.update(true, false)
                     if (ev.hasError()) {
@@ -1040,11 +1206,20 @@ class MainActivity : ComponentActivity() {
 }
 
 class GridOverlay(context: Context) : View(context) {
-    private val p = Paint()
+    private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val lineP = Paint(Paint.ANTI_ALIAS_FLAG)
+
+    var tilt = Float.NaN
+        set(v) {
+            field = v
+            invalidate()
+        }
 
     init {
         p.color = 0x66FFFFFF
         p.strokeWidth = 2f
+        lineP.strokeWidth = 4f
+        lineP.strokeCap = Paint.Cap.ROUND
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -1053,6 +1228,18 @@ class GridOverlay(context: Context) : View(context) {
         for (i in 1..2) {
             canvas.drawLine(w * i / 3f, 0f, w * i / 3f, h, p)
             canvas.drawLine(0f, h * i / 3f, w, h * i / 3f, p)
+        }
+        val t = tilt
+        if (!t.isNaN() && abs(t) < 35f) {
+            val cx = w / 2f
+            val cy = h / 2f
+            val half = w * 0.12f
+            val level = abs(t) < 2f
+            lineP.color = if (level) 0xFFFFD60A.toInt() else 0xCCFFFFFF.toInt()
+            canvas.save()
+            canvas.rotate(if (level) 0f else -t, cx, cy)
+            canvas.drawLine(cx - half, cy, cx + half, cy, lineP)
+            canvas.restore()
         }
     }
 }
