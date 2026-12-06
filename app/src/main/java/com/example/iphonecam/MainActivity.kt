@@ -17,6 +17,7 @@ import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.media.MediaActionSound
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -78,8 +79,10 @@ class MainActivity : ComponentActivity() {
     private val yellow = 0xFFFFD60A.toInt()
     private val maxZoom = 50f
     private val handler = Handler(Looper.getMainLooper())
+    private val sound = MediaActionSound()
 
     private lateinit var root: FrameLayout
+    private lateinit var previewFrame: FrameLayout
     private lateinit var previewView: PreviewView
     private lateinit var gridOverlay: GridOverlay
     private lateinit var focusBox: View
@@ -89,14 +92,17 @@ class MainActivity : ComponentActivity() {
     private lateinit var chipRow: LinearLayout
     private lateinit var countdownText: TextView
     private lateinit var recTimer: TextView
+    private lateinit var lockLabel: TextView
+    private lateinit var flashOverlay: View
     private lateinit var shutter: ShutterView
     private lateinit var thumb: ImageView
     private lateinit var flashBtn: TextView
     private lateinit var timerBtn: TextView
     private lateinit var ratioBtn: TextView
     private lateinit var gridBtn: TextView
-    private lateinit var photoLabel: TextView
     private lateinit var videoLabel: TextView
+    private lateinit var photoLabel: TextView
+    private lateinit var squareLabel: TextView
     private val chips = ArrayList<Pair<TextView, Float>>()
 
     private var provider: ProcessCameraProvider? = null
@@ -106,6 +112,8 @@ class MainActivity : ComponentActivity() {
     private var recording: Recording? = null
     private var lensFacing = CameraSelector.LENS_FACING_BACK
     private var videoMode = false
+    private var squareMode = false
+    private var videoQuality = 1
     private var flashMode = 0
     private var timerSecs = 0
     private var aspectMode = 0
@@ -138,6 +146,9 @@ class MainActivity : ComponentActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.statusBarColor = Color.BLACK
         window.navigationBarColor = Color.BLACK
+        sound.load(MediaActionSound.SHUTTER_CLICK)
+        sound.load(MediaActionSound.START_VIDEO_RECORDING)
+        sound.load(MediaActionSound.STOP_VIDEO_RECORDING)
         buildUi()
         setContentView(root)
         if (hasCameraPermission()) {
@@ -154,6 +165,11 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         super.onStop()
         recording?.stop()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        sound.release()
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
@@ -197,6 +213,14 @@ class MainActivity : ComponentActivity() {
         if (z < 10f) String.format(Locale.US, "%.1fx", z)
         else String.format(Locale.US, "%.0fx", z)
 
+    private fun effectiveAspect() = if (squareMode) 2 else aspectMode
+
+    private fun qualityName() = when (videoQuality) {
+        0 -> "HD"
+        2 -> "4K"
+        else -> "FHD"
+    }
+
     // ---------- UI ----------
 
     private fun buildUi() {
@@ -206,10 +230,13 @@ class MainActivity : ComponentActivity() {
         root = FrameLayout(this)
         root.setBackgroundColor(Color.BLACK)
 
+        // fixed-ratio frame: digital zoom only scales the picture inside it
+        previewFrame = FrameLayout(this)
+        previewFrame.clipChildren = true
         previewView = PreviewView(this)
-        previewView.scaleType = PreviewView.ScaleType.FIT_CENTER
+        previewView.scaleType = PreviewView.ScaleType.FILL_CENTER
         previewView.implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-        root.addView(previewView, FrameLayout.LayoutParams(match, match))
+        previewFrame.addView(previewView, FrameLayout.LayoutParams(match, match))
 
         val scaleDetector = ScaleGestureDetector(
             this,
@@ -225,8 +252,13 @@ class MainActivity : ComponentActivity() {
             this,
             object : GestureDetector.SimpleOnGestureListener() {
                 override fun onSingleTapUp(e: MotionEvent): Boolean {
-                    focusAt(e.x, e.y, e.rawX, e.rawY)
+                    focusAt(e.x, e.y, e.rawX, e.rawY, false)
                     return true
+                }
+
+                override fun onLongPress(e: MotionEvent) {
+                    previewView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                    focusAt(e.x, e.y, e.rawX, e.rawY, true)
                 }
             }
         )
@@ -238,7 +270,10 @@ class MainActivity : ComponentActivity() {
 
         gridOverlay = GridOverlay(this)
         gridOverlay.visibility = View.GONE
-        root.addView(gridOverlay, FrameLayout.LayoutParams(match, match))
+        previewFrame.addView(gridOverlay, FrameLayout.LayoutParams(match, match))
+
+        root.addView(previewFrame, FrameLayout.LayoutParams(match, match, Gravity.CENTER))
+        root.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> applyFrame() }
 
         focusBox = View(this)
         val fb = GradientDrawable()
@@ -287,10 +322,19 @@ class MainActivity : ComponentActivity() {
             updateTopLabels()
         }
         ratioBtn.setOnClickListener {
-            if (videoMode || recording != null) return@setOnClickListener
-            aspectMode = (aspectMode + 1) % 3
-            updateTopLabels()
-            bindCamera()
+            if (recording != null) return@setOnClickListener
+            if (videoMode) {
+                videoQuality = (videoQuality + 1) % 3
+                updateTopLabels()
+                bindCamera()
+            } else if (squareMode) {
+                toast("Square mode mein ratio fixed hai")
+            } else {
+                aspectMode = (aspectMode + 1) % 3
+                updateTopLabels()
+                applyFrame()
+                bindCamera()
+            }
         }
         gridBtn.setOnClickListener {
             gridOverlay.visibility =
@@ -306,6 +350,16 @@ class MainActivity : ComponentActivity() {
         val rtLp = FrameLayout.LayoutParams(wrap, wrap, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
         rtLp.topMargin = dp(60)
         root.addView(recTimer, rtLp)
+
+        // AE/AF lock label
+        lockLabel = label("AE/AF LOCK", 12f, true)
+        lockLabel.setTextColor(Color.BLACK)
+        lockLabel.setBackgroundColor(yellow)
+        lockLabel.setPadding(dp(10), dp(4), dp(10), dp(4))
+        lockLabel.visibility = View.GONE
+        val llLp = FrameLayout.LayoutParams(wrap, wrap, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
+        llLp.topMargin = dp(96)
+        root.addView(lockLabel, llLp)
 
         // zoom chips (1x, 3x, 5x)
         chipRow = LinearLayout(this)
@@ -325,14 +379,18 @@ class MainActivity : ComponentActivity() {
         val modeRow = LinearLayout(this)
         modeRow.orientation = LinearLayout.HORIZONTAL
         modeRow.gravity = Gravity.CENTER
-        photoLabel = label("PHOTO", 13f, true)
         videoLabel = label("VIDEO", 13f, true)
-        photoLabel.setPadding(dp(18), dp(8), dp(18), dp(8))
-        videoLabel.setPadding(dp(18), dp(8), dp(18), dp(8))
-        photoLabel.setOnClickListener { setMode(false) }
-        videoLabel.setOnClickListener { setMode(true) }
-        modeRow.addView(photoLabel)
+        photoLabel = label("PHOTO", 13f, true)
+        squareLabel = label("SQUARE", 13f, true)
+        videoLabel.setPadding(dp(14), dp(8), dp(14), dp(8))
+        photoLabel.setPadding(dp(14), dp(8), dp(14), dp(8))
+        squareLabel.setPadding(dp(14), dp(8), dp(14), dp(8))
+        videoLabel.setOnClickListener { setMode(0) }
+        photoLabel.setOnClickListener { setMode(1) }
+        squareLabel.setOnClickListener { setMode(2) }
         modeRow.addView(videoLabel)
+        modeRow.addView(photoLabel)
+        modeRow.addView(squareLabel)
 
         // shutter row
         val shutterRow = LinearLayout(this)
@@ -389,16 +447,56 @@ class MainActivity : ComponentActivity() {
             handler.removeCallbacks(hideDial)
             if (!t) scheduleHideDial()
         }
-        root.addView(zoomDial, FrameLayout.LayoutParams(match, dp(100), Gravity.BOTTOM))
+        root.addView(zoomDial, FrameLayout.LayoutParams(match, dp(150), Gravity.BOTTOM))
         bottomPanel.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> positionDial() }
 
         countdownText = label("", 96f, true)
         countdownText.visibility = View.GONE
         root.addView(countdownText, FrameLayout.LayoutParams(wrap, wrap, Gravity.CENTER))
 
+        // white screen used as flash for the front camera
+        flashOverlay = View(this)
+        flashOverlay.setBackgroundColor(0xF2FFFFFF.toInt())
+        flashOverlay.visibility = View.GONE
+        root.addView(flashOverlay, FrameLayout.LayoutParams(match, match))
+
         photoLabel.setTextColor(yellow)
         updateTopLabels()
         updateChips()
+    }
+
+    private fun frameRatio(): Float {
+        if (videoMode) return 9f / 16f
+        return when (effectiveAspect()) {
+            1 -> 9f / 16f
+            2 -> 1f
+            else -> 3f / 4f
+        }
+    }
+
+    private fun applyFrame() {
+        val rw = root.width
+        val rh = root.height
+        if (rw == 0 || rh == 0) return
+        val ratio = frameRatio()
+        val full = ratio < 0.6f
+        val topM = if (full) 0 else dp(48)
+        val availH = rh - topM
+        var w = rw
+        var h = (w / ratio).toInt()
+        if (h > availH) {
+            h = availH
+            w = (h * ratio).toInt()
+        }
+        val lp = previewFrame.layoutParams as FrameLayout.LayoutParams
+        val g = if (full) Gravity.CENTER else (Gravity.TOP or Gravity.CENTER_HORIZONTAL)
+        if (lp.width != w || lp.height != h || lp.topMargin != topM || lp.gravity != g) {
+            lp.width = w
+            lp.height = h
+            lp.topMargin = topM
+            lp.gravity = g
+            previewFrame.layoutParams = lp
+        }
     }
 
     private fun positionDial() {
@@ -419,13 +517,19 @@ class MainActivity : ComponentActivity() {
         flashBtn.setTextColor(if (flashMode == 0) Color.WHITE else yellow)
         timerBtn.text = if (timerSecs == 0) "⏱ OFF" else "⏱ ${timerSecs}s"
         timerBtn.setTextColor(if (timerSecs == 0) Color.WHITE else yellow)
-        ratioBtn.text = if (videoMode) "16:9" else when (aspectMode) {
-            1 -> "16:9"
-            2 -> "1:1"
-            else -> "4:3"
+        if (videoMode) {
+            ratioBtn.text = qualityName()
+            ratioBtn.alpha = 1f
+            ratioBtn.setTextColor(Color.WHITE)
+        } else {
+            ratioBtn.text = when (effectiveAspect()) {
+                1 -> "16:9"
+                2 -> "1:1"
+                else -> "4:3"
+            }
+            ratioBtn.alpha = if (squareMode) 0.4f else 1f
+            ratioBtn.setTextColor(if (!squareMode && aspectMode != 0) yellow else Color.WHITE)
         }
-        ratioBtn.alpha = if (videoMode) 0.4f else 1f
-        ratioBtn.setTextColor(if (!videoMode && aspectMode != 0) yellow else Color.WHITE)
         gridBtn.setTextColor(if (gridOverlay.visibility == View.VISIBLE) yellow else Color.WHITE)
     }
 
@@ -435,13 +539,19 @@ class MainActivity : ComponentActivity() {
         else -> ImageCapture.FLASH_MODE_OFF
     }
 
-    private fun setMode(video: Boolean) {
-        if (recording != null || video == videoMode) return
-        videoMode = video
-        photoLabel.setTextColor(if (video) Color.WHITE else yellow)
-        videoLabel.setTextColor(if (video) yellow else Color.WHITE)
-        shutter.update(video, false)
+    private fun setMode(m: Int) {
+        if (recording != null) return
+        val v = m == 0
+        val s = m == 2
+        if (v == videoMode && s == squareMode) return
+        videoMode = v
+        squareMode = s
+        videoLabel.setTextColor(if (m == 0) yellow else Color.WHITE)
+        photoLabel.setTextColor(if (m == 1) yellow else Color.WHITE)
+        squareLabel.setTextColor(if (m == 2) yellow else Color.WHITE)
+        shutter.update(v, false)
         updateTopLabels()
+        applyFrame()
         bindCamera()
     }
 
@@ -462,7 +572,8 @@ class MainActivity : ComponentActivity() {
             val selector = CameraSelector.Builder().requireLensFacing(lensFacing).build()
             val rot = previewView.display?.rotation ?: Surface.ROTATION_0
             if (!videoMode) {
-                val ar = if (aspectMode == 1) AspectRatio.RATIO_16_9 else AspectRatio.RATIO_4_3
+                val ea = effectiveAspect()
+                val ar = if (ea == 1) AspectRatio.RATIO_16_9 else AspectRatio.RATIO_4_3
                 val preview = Preview.Builder().setTargetAspectRatio(ar).build()
                 preview.setSurfaceProvider(previewView.surfaceProvider)
                 val ic = ImageCapture.Builder()
@@ -470,7 +581,7 @@ class MainActivity : ComponentActivity() {
                     .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
                     .setFlashMode(flashConst())
                     .build()
-                val ratio = when (aspectMode) {
+                val ratio = when (ea) {
                     1 -> Rational(9, 16)
                     2 -> Rational(1, 1)
                     else -> Rational(3, 4)
@@ -488,10 +599,15 @@ class MainActivity : ComponentActivity() {
                     .setTargetAspectRatio(AspectRatio.RATIO_16_9)
                     .build()
                 preview.setSurfaceProvider(previewView.surfaceProvider)
+                val q = when (videoQuality) {
+                    0 -> Quality.HD
+                    2 -> Quality.UHD
+                    else -> Quality.FHD
+                }
                 val recorder = Recorder.Builder()
                     .setQualitySelector(
                         QualitySelector.from(
-                            Quality.FHD,
+                            q,
                             FallbackStrategy.lowerQualityOrHigherThan(Quality.SD)
                         )
                     )
@@ -503,6 +619,8 @@ class MainActivity : ComponentActivity() {
             }
             camera?.cameraControl?.enableTorch(videoMode && flashMode == 2)
             expView.visibility = View.GONE
+            lockLabel.visibility = View.GONE
+            focusBox.visibility = View.GONE
             setZoom(totalZoom)
             true
         } catch (e: Exception) {
@@ -632,10 +750,13 @@ class MainActivity : ComponentActivity() {
 
     // ---------- focus + exposure ----------
 
-    private fun focusAt(x: Float, y: Float, rawX: Float, rawY: Float) {
+    private fun focusAt(x: Float, y: Float, rawX: Float, rawY: Float, lock: Boolean) {
         val cam = camera ?: return
         val point = previewView.meteringPointFactory.createPoint(x, y)
-        cam.cameraControl.startFocusAndMetering(FocusMeteringAction.Builder(point).build())
+        val builder = FocusMeteringAction.Builder(point)
+        if (lock) builder.disableAutoCancel()
+        cam.cameraControl.startFocusAndMetering(builder.build())
+
         val loc = IntArray(2)
         root.getLocationOnScreen(loc)
         val bx = rawX - loc[0]
@@ -647,10 +768,19 @@ class MainActivity : ComponentActivity() {
         focusBox.scaleX = 1.3f
         focusBox.scaleY = 1.3f
         focusBox.visibility = View.VISIBLE
-        focusBox.animate().scaleX(1f).scaleY(1f).setStartDelay(0).setDuration(200)
-            .withEndAction {
-                focusBox.animate().alpha(0f).setStartDelay(900).setDuration(300).start()
-            }.start()
+        if (lock) {
+            lockLabel.visibility = View.VISIBLE
+            focusBox.animate().alpha(1f).scaleX(1f).scaleY(1f)
+                .setStartDelay(0).setDuration(200)
+                .withEndAction { }
+                .start()
+        } else {
+            lockLabel.visibility = View.GONE
+            focusBox.animate().scaleX(1f).scaleY(1f).setStartDelay(0).setDuration(200)
+                .withEndAction {
+                    focusBox.animate().alpha(0f).setStartDelay(900).setDuration(300).start()
+                }.start()
+        }
 
         val es = cam.cameraInfo.exposureState
         if (es.isExposureCompensationSupported) {
@@ -714,36 +844,85 @@ class MainActivity : ComponentActivity() {
     private fun stamp() =
         SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(System.currentTimeMillis())
 
+    private fun screenFlash(on: Boolean) {
+        flashOverlay.visibility = if (on) View.VISIBLE else View.GONE
+        val lp = window.attributes
+        lp.screenBrightness = if (on) 1f else WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+        window.attributes = lp
+    }
+
     private fun takePhoto() {
         val ic = imageCapture ?: return
+        if (lensFacing == CameraSelector.LENS_FACING_FRONT && flashMode != 0) {
+            screenFlash(true)
+            handler.postDelayed({ capture(ic, true) }, 350)
+        } else {
+            capture(ic, false)
+        }
+    }
+
+    private fun capture(ic: ImageCapture, flashed: Boolean) {
+        sound.play(MediaActionSound.SHUTTER_CLICK)
         val cv = ContentValues()
         cv.put(MediaStore.MediaColumns.DISPLAY_NAME, "IMG_" + stamp())
         cv.put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
         if (Build.VERSION.SDK_INT >= 29) {
             cv.put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/IPhoneCam")
         }
+        val md = ImageCapture.Metadata()
+        md.isReversedHorizontal = lensFacing == CameraSelector.LENS_FACING_FRONT
         val opts = ImageCapture.OutputFileOptions.Builder(
             contentResolver, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv
-        ).build()
+        ).setMetadata(md).build()
         val extra = previewView.scaleX
-        ic.takePicture(
-            opts,
-            ContextCompat.getMainExecutor(this),
-            object : ImageCapture.OnImageSavedCallback {
-                override fun onImageSaved(r: ImageCapture.OutputFileResults) {
-                    val uri = r.savedUri ?: return
-                    lastUri = uri
-                    Thread {
-                        if (extra > 1.01f) cropSaved(uri, extra)
-                        runOnUiThread { showThumb(uri) }
-                    }.start()
-                }
+        try {
+            ic.takePicture(
+                opts,
+                ContextCompat.getMainExecutor(this),
+                object : ImageCapture.OnImageSavedCallback {
+                    override fun onImageSaved(r: ImageCapture.OutputFileResults) {
+                        if (flashed) screenFlash(false)
+                        val uri = r.savedUri ?: return
+                        lastUri = uri
+                        Thread {
+                            if (extra > 1.01f) cropSaved(uri, extra)
+                            runOnUiThread { showThumb(uri) }
+                        }.start()
+                    }
 
-                override fun onError(exception: ImageCaptureException) {
-                    toast("Photo save nahi hui")
+                    override fun onError(exception: ImageCaptureException) {
+                        if (flashed) screenFlash(false)
+                        toast("Photo save nahi hui")
+                    }
                 }
+            )
+        } catch (e: Exception) {
+            if (flashed) screenFlash(false)
+        }
+    }
+
+    private fun matrixFor(o: Int): Matrix? {
+        val m = Matrix()
+        when (o) {
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> m.setScale(-1f, 1f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> m.setRotate(180f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> {
+                m.setRotate(180f)
+                m.postScale(-1f, 1f)
             }
-        )
+            ExifInterface.ORIENTATION_TRANSPOSE -> {
+                m.setRotate(90f)
+                m.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_ROTATE_90 -> m.setRotate(90f)
+            ExifInterface.ORIENTATION_TRANSVERSE -> {
+                m.setRotate(-90f)
+                m.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_ROTATE_270 -> m.setRotate(-90f)
+            else -> return null
+        }
+        return m
     }
 
     private fun cropSaved(uri: Uri, extra: Float) {
@@ -766,15 +945,8 @@ class MainActivity : ComponentActivity() {
             dec.recycle()
             pfd.close()
             if (region == null) return
-            val deg = when (orient) {
-                ExifInterface.ORIENTATION_ROTATE_90 -> 90f
-                ExifInterface.ORIENTATION_ROTATE_180 -> 180f
-                ExifInterface.ORIENTATION_ROTATE_270 -> 270f
-                else -> 0f
-            }
-            val out = if (deg != 0f) {
-                val m = Matrix()
-                m.postRotate(deg)
+            val m = matrixFor(orient)
+            val out = if (m != null) {
                 Bitmap.createBitmap(region, 0, 0, region.width, region.height, m, true)
             } else {
                 region
@@ -841,6 +1013,7 @@ class MainActivity : ComponentActivity() {
         recording = pending.start(ContextCompat.getMainExecutor(this)) { ev ->
             when (ev) {
                 is VideoRecordEvent.Start -> {
+                    sound.play(MediaActionSound.START_VIDEO_RECORDING)
                     shutter.update(true, true)
                     recTimer.text = "● 00:00"
                     recTimer.visibility = View.VISIBLE
@@ -850,6 +1023,7 @@ class MainActivity : ComponentActivity() {
                     recTimer.text = String.format(Locale.US, "● %02d:%02d", s / 60, s % 60)
                 }
                 is VideoRecordEvent.Finalize -> {
+                    sound.play(MediaActionSound.STOP_VIDEO_RECORDING)
                     recording = null
                     recTimer.visibility = View.GONE
                     shutter.update(true, false)
@@ -928,6 +1102,7 @@ class ZoomDialView(context: Context) : View(context) {
     private val d = resources.displayMetrics.density
     private val bgP = Paint(Paint.ANTI_ALIAS_FLAG)
     private val tickP = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val dotP = Paint(Paint.ANTI_ALIAS_FLAG)
     private val textP = Paint(Paint.ANTI_ALIAS_FLAG)
     private val valP = Paint(Paint.ANTI_ALIAS_FLAG)
     private val ticks = floatArrayOf(
@@ -941,6 +1116,7 @@ class ZoomDialView(context: Context) : View(context) {
         bgP.color = 0xB3202020.toInt()
         tickP.strokeWidth = 1.5f * d
         tickP.strokeCap = Paint.Cap.ROUND
+        dotP.color = 0xCCFFFFFF.toInt()
         textP.textAlign = Paint.Align.CENTER
         textP.textSize = 12f * d
         textP.color = Color.WHITE
@@ -951,34 +1127,38 @@ class ZoomDialView(context: Context) : View(context) {
         valP.typeface = Typeface.DEFAULT_BOLD
     }
 
-    fun pxPerLog(): Float = if (width > 0) width / 3.2f else 300f
+    fun pxPerLog(): Float = if (width > 0) width * 0.36f else 400f
 
     override fun onDraw(canvas: Canvas) {
         val w = width.toFloat()
-        val r = w * 1.1f
+        val r = w * 0.55f
         val cx = w / 2f
-        val topY = 44f * d
+        val topY = 38f * d
         val cy = topY + r
-        canvas.drawCircle(cx, cy, r + 30f * d, bgP)
+        canvas.drawCircle(cx, cy, r + 26f * d, bgP)
         val ppl = pxPerLog()
         for (v in ticks) {
             val th = ln(v / zoom) * ppl / r
-            if (abs(th) > 0.62f) continue
+            if (abs(th) > 1.15f) continue
             val px = cx + r * sin(th)
             val py = cy - r * cos(th)
             val major = labeled.any { it == v }
             canvas.save()
             canvas.rotate(Math.toDegrees(th.toDouble()).toFloat(), px, py)
-            tickP.color = if (major) Color.WHITE else 0x99FFFFFF.toInt()
-            canvas.drawLine(px, py, px, py + (if (major) 12f else 6f) * d, tickP)
             if (major) {
+                tickP.color = Color.WHITE
+                canvas.drawLine(px, py, px, py + 10f * d, tickP)
                 val t = if (v < 1f) ".5" else v.toInt().toString()
-                canvas.drawText(t, px, py - 6f * d, textP)
+                canvas.drawText(t, px, py - 8f * d, textP)
+            } else {
+                canvas.drawCircle(px, py + 4f * d, 1.7f * d, dotP)
             }
             canvas.restore()
         }
         tickP.color = valP.color
-        canvas.drawLine(cx, topY - 6f * d, cx, topY + 18f * d, tickP)
+        tickP.strokeWidth = 2.5f * d
+        canvas.drawLine(cx, topY - 6f * d, cx, topY + 14f * d, tickP)
+        tickP.strokeWidth = 1.5f * d
         canvas.drawText(String.format(Locale.US, "%.1fx", zoom), cx, topY + 42f * d, valP)
     }
 
