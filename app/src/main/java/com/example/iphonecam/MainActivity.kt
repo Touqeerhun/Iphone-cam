@@ -3,6 +3,7 @@ package com.example.iphonecam
 import android.Manifest
 import android.animation.ValueAnimator
 import android.content.ActivityNotFoundException
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -12,6 +13,8 @@ import android.graphics.BitmapFactory
 import android.graphics.BitmapRegionDecoder
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Rect
@@ -22,6 +25,7 @@ import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.media.MediaActionSound
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -47,6 +51,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.AspectRatio
 import androidx.camera.core.Camera
@@ -69,6 +74,7 @@ import androidx.camera.video.VideoRecordEvent
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import androidx.exifinterface.media.ExifInterface
+import java.io.ByteArrayOutputStream
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.concurrent.Executors
@@ -80,6 +86,8 @@ import kotlin.math.ln
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
+
+class MediaItem(val uri: Uri, val video: Boolean)
 
 class MainActivity : ComponentActivity() {
 
@@ -109,10 +117,16 @@ class MainActivity : ComponentActivity() {
     private lateinit var timerBtn: TextView
     private lateinit var ratioBtn: TextView
     private lateinit var gridBtn: TextView
+    private lateinit var filterBtn: TextView
     private lateinit var videoLabel: TextView
     private lateinit var photoLabel: TextView
     private lateinit var squareLabel: TextView
+    private lateinit var viewer: FrameLayout
+    private lateinit var viewImg: ImageView
+    private lateinit var viewPlay: TextView
+    private lateinit var viewCount: TextView
     private val chips = ArrayList<Pair<TextView, Float>>()
+    private val items = ArrayList<MediaItem>()
 
     private var provider: ProcessCameraProvider? = null
     private var camera: Camera? = null
@@ -130,6 +144,7 @@ class MainActivity : ComponentActivity() {
     private var flashMode = 0
     private var timerSecs = 0
     private var aspectMode = 0
+    private var filterMode = 0
     private var gridOn = false
     private var totalZoom = 1f
     private var lastUri: Uri? = null
@@ -139,6 +154,8 @@ class MainActivity : ComponentActivity() {
     private var bursting = false
     private var burstCount = 0
     private var pendingSaves = 0
+    private var viewIndex = 0
+    private var viewToken = 0
     private var zoomAnim: ValueAnimator? = null
 
     private val hideDial = Runnable {
@@ -177,6 +194,12 @@ class MainActivity : ComponentActivity() {
         override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
     }
 
+    private val deleteLauncher = registerForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult()
+    ) { r ->
+        if (r.resultCode == RESULT_OK) afterDelete()
+    }
+
     private val permLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
@@ -207,6 +230,7 @@ class MainActivity : ComponentActivity() {
         sound.load(MediaActionSound.START_VIDEO_RECORDING)
         sound.load(MediaActionSound.STOP_VIDEO_RECORDING)
         loadPrefs()
+        applyLaunchIntent()
         buildUi()
         setContentView(root)
         if (hasCameraPermission()) {
@@ -245,8 +269,19 @@ class MainActivity : ComponentActivity() {
         ioExec.shutdown()
     }
 
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        if (viewer.visibility == View.VISIBLE) {
+            closeViewer()
+        } else {
+            super.onBackPressed()
+        }
+    }
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        if (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
+        if (viewer.visibility != View.VISIBLE &&
+            (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)
+        ) {
             if (event == null || event.repeatCount == 0) onShutter()
             return true
         }
@@ -294,7 +329,54 @@ class MainActivity : ComponentActivity() {
         else -> "FHD"
     }
 
-    // ---------- saved settings ----------
+    private fun filterName() = when (filterMode) {
+        1 -> "MONO"
+        2 -> "WARM"
+        3 -> "COOL"
+        4 -> "VIVID"
+        else -> "FX"
+    }
+
+    private fun filterMatrix(f: Int): FloatArray? = when (f) {
+        1 -> floatArrayOf(
+            0.299f, 0.587f, 0.114f, 0f, 0f,
+            0.299f, 0.587f, 0.114f, 0f, 0f,
+            0.299f, 0.587f, 0.114f, 0f, 0f,
+            0f, 0f, 0f, 1f, 0f
+        )
+        2 -> floatArrayOf(
+            1.08f, 0f, 0f, 0f, 6f,
+            0f, 1f, 0f, 0f, 0f,
+            0f, 0f, 0.9f, 0f, 0f,
+            0f, 0f, 0f, 1f, 0f
+        )
+        3 -> floatArrayOf(
+            0.92f, 0f, 0f, 0f, 0f,
+            0f, 1f, 0f, 0f, 0f,
+            0f, 0f, 1.1f, 0f, 6f,
+            0f, 0f, 0f, 1f, 0f
+        )
+        4 -> floatArrayOf(
+            1.27545f, -0.25025f, -0.0252f, 0f, 0f,
+            -0.07455f, 1.09975f, -0.0252f, 0f, 0f,
+            -0.07455f, -0.25025f, 1.3248f, 0f, 0f,
+            0f, 0f, 0f, 1f, 0f
+        )
+        else -> null
+    }
+
+    private fun applyPreviewFilter() {
+        val m = filterMatrix(if (videoMode) 0 else filterMode)
+        if (m == null) {
+            previewView.setLayerType(View.LAYER_TYPE_NONE, null)
+        } else {
+            val p = Paint()
+            p.colorFilter = ColorMatrixColorFilter(ColorMatrix(m))
+            previewView.setLayerType(View.LAYER_TYPE_HARDWARE, p)
+        }
+    }
+
+    // ---------- saved settings / launch ----------
 
     private fun loadPrefs() {
         val sp = getSharedPreferences("cam", Context.MODE_PRIVATE)
@@ -303,6 +385,7 @@ class MainActivity : ComponentActivity() {
         timerSecs = if (t == 3 || t == 10) t else 0
         aspectMode = sp.getInt("aspect", 0).coerceIn(0, 2)
         videoQuality = sp.getInt("quality", 1).coerceIn(0, 2)
+        filterMode = sp.getInt("filter", 0).coerceIn(0, 4)
         gridOn = sp.getBoolean("grid", false)
         val m = sp.getInt("mode", 1)
         videoMode = m == 0
@@ -316,9 +399,30 @@ class MainActivity : ComponentActivity() {
             .putInt("timer", timerSecs)
             .putInt("aspect", aspectMode)
             .putInt("quality", videoQuality)
+            .putInt("filter", filterMode)
             .putBoolean("grid", gridOverlay.visibility == View.VISIBLE)
             .putInt("mode", m)
             .apply()
+    }
+
+    private fun applyLaunchIntent() {
+        when (intent?.action) {
+            "com.example.iphonecam.PHOTO" -> {
+                videoMode = false
+                squareMode = false
+                lensFacing = CameraSelector.LENS_FACING_BACK
+            }
+            "com.example.iphonecam.VIDEO" -> {
+                videoMode = true
+                squareMode = false
+                lensFacing = CameraSelector.LENS_FACING_BACK
+            }
+            "com.example.iphonecam.SELFIE" -> {
+                videoMode = false
+                squareMode = false
+                lensFacing = CameraSelector.LENS_FACING_FRONT
+            }
+        }
     }
 
     // ---------- UI ----------
@@ -396,13 +500,15 @@ class MainActivity : ComponentActivity() {
         top.orientation = LinearLayout.HORIZONTAL
         top.gravity = Gravity.CENTER_VERTICAL
         top.setBackgroundColor(0x99000000.toInt())
-        flashBtn = label("", 14f, true)
-        timerBtn = label("", 14f, true)
-        ratioBtn = label("", 14f, true)
-        gridBtn = label("GRID", 14f, true)
+        flashBtn = label("", 13f, true)
+        timerBtn = label("", 13f, true)
+        ratioBtn = label("", 13f, true)
+        filterBtn = label("", 13f, true)
+        gridBtn = label("GRID", 13f, true)
         top.addView(flashBtn, LinearLayout.LayoutParams(0, dp(48), 1f))
         top.addView(timerBtn, LinearLayout.LayoutParams(0, dp(48), 1f))
         top.addView(ratioBtn, LinearLayout.LayoutParams(0, dp(48), 1f))
+        top.addView(filterBtn, LinearLayout.LayoutParams(0, dp(48), 1f))
         top.addView(gridBtn, LinearLayout.LayoutParams(0, dp(48), 1f))
         root.addView(top, FrameLayout.LayoutParams(match, wrap, Gravity.TOP))
 
@@ -434,6 +540,15 @@ class MainActivity : ComponentActivity() {
                 applyFrame()
                 bindCamera()
             }
+        }
+        filterBtn.setOnClickListener {
+            if (videoMode) {
+                toast("Video mein filter nahi chalta")
+                return@setOnClickListener
+            }
+            filterMode = (filterMode + 1) % 5
+            applyPreviewFilter()
+            updateTopLabels()
         }
         gridBtn.setOnClickListener {
             gridOverlay.visibility =
@@ -505,7 +620,7 @@ class MainActivity : ComponentActivity() {
         thumb.background = tbg
         thumb.outlineProvider = ViewOutlineProvider.BACKGROUND
         thumb.clipToOutline = true
-        thumb.setOnClickListener { openGallery() }
+        thumb.setOnClickListener { openViewer() }
         leftBox.addView(
             thumb,
             FrameLayout.LayoutParams(dp(52), dp(52), Gravity.START or Gravity.CENTER_VERTICAL)
@@ -589,10 +704,86 @@ class MainActivity : ComponentActivity() {
         flashOverlay.visibility = View.GONE
         root.addView(flashOverlay, FrameLayout.LayoutParams(match, match))
 
+        buildViewer()
+
         updateModeLabels()
         shutter.update(videoMode, false)
         updateTopLabels()
         updateChips()
+        applyPreviewFilter()
+    }
+
+    private fun buildViewer() {
+        val match = ViewGroup.LayoutParams.MATCH_PARENT
+        val wrap = ViewGroup.LayoutParams.WRAP_CONTENT
+
+        viewer = FrameLayout(this)
+        viewer.setBackgroundColor(Color.BLACK)
+        viewer.visibility = View.GONE
+
+        viewImg = ImageView(this)
+        viewImg.scaleType = ImageView.ScaleType.FIT_CENTER
+        viewer.addView(viewImg, FrameLayout.LayoutParams(match, match))
+
+        viewPlay = label("▶", 40f)
+        viewPlay.background = circleBg(0x99000000.toInt())
+        viewPlay.visibility = View.GONE
+        viewPlay.setOnClickListener { playCurrent() }
+        viewer.addView(viewPlay, FrameLayout.LayoutParams(dp(96), dp(96), Gravity.CENTER))
+
+        val closeBtn = label("✕", 22f, true)
+        closeBtn.setOnClickListener { closeViewer() }
+        viewer.addView(
+            closeBtn,
+            FrameLayout.LayoutParams(dp(56), dp(56), Gravity.TOP or Gravity.START)
+        )
+
+        viewCount = label("", 14f, true)
+        viewer.addView(
+            viewCount,
+            FrameLayout.LayoutParams(wrap, dp(56), Gravity.TOP or Gravity.CENTER_HORIZONTAL)
+        )
+
+        val vbar = LinearLayout(this)
+        vbar.orientation = LinearLayout.HORIZONTAL
+        vbar.setBackgroundColor(0x99000000.toInt())
+        val shareB = label("SHARE", 14f, true)
+        val editB = label("EDIT", 14f, true)
+        val delB = label("DELETE", 14f, true)
+        delB.setTextColor(0xFFFF453A.toInt())
+        shareB.setOnClickListener { shareCurrent() }
+        editB.setOnClickListener { editCurrent() }
+        delB.setOnClickListener { deleteCurrent() }
+        vbar.addView(shareB, LinearLayout.LayoutParams(0, dp(56), 1f))
+        vbar.addView(editB, LinearLayout.LayoutParams(0, dp(56), 1f))
+        vbar.addView(delB, LinearLayout.LayoutParams(0, dp(56), 1f))
+        viewer.addView(vbar, FrameLayout.LayoutParams(match, wrap, Gravity.BOTTOM))
+
+        val swipe = GestureDetector(
+            this,
+            object : GestureDetector.SimpleOnGestureListener() {
+                override fun onDown(e: MotionEvent): Boolean = true
+
+                override fun onFling(
+                    e1: MotionEvent?,
+                    e2: MotionEvent,
+                    velocityX: Float,
+                    velocityY: Float
+                ): Boolean {
+                    if (abs(velocityX) > abs(velocityY) && abs(velocityX) > 800f) {
+                        if (velocityX < 0) showItem(viewIndex + 1) else showItem(viewIndex - 1)
+                        return true
+                    }
+                    return false
+                }
+            }
+        )
+        viewer.setOnTouchListener { _, ev ->
+            swipe.onTouchEvent(ev)
+            true
+        }
+
+        root.addView(viewer, FrameLayout.LayoutParams(match, match))
     }
 
     private fun frameRatio(): Float {
@@ -696,6 +887,9 @@ class MainActivity : ComponentActivity() {
             ratioBtn.alpha = if (squareMode) 0.4f else 1f
             ratioBtn.setTextColor(if (!squareMode && aspectMode != 0) yellow else Color.WHITE)
         }
+        filterBtn.text = if (videoMode) "FX" else filterName()
+        filterBtn.alpha = if (videoMode) 0.4f else 1f
+        filterBtn.setTextColor(if (!videoMode && filterMode != 0) yellow else Color.WHITE)
         gridBtn.setTextColor(if (gridOverlay.visibility == View.VISIBLE) yellow else Color.WHITE)
         savePrefs()
     }
@@ -716,6 +910,7 @@ class MainActivity : ComponentActivity() {
         updateModeLabels()
         shutter.update(v, false)
         updateTopLabels()
+        applyPreviewFilter()
         applyFrame()
         bindCamera()
     }
@@ -1063,6 +1258,7 @@ class MainActivity : ComponentActivity() {
             contentResolver, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv
         ).setMetadata(md).build()
         val extra = previewView.scaleX
+        val filt = if (videoMode) 0 else filterMode
         pendingSaves++
         try {
             ic.takePicture(
@@ -1076,7 +1272,7 @@ class MainActivity : ComponentActivity() {
                         if (uri != null) {
                             lastUri = uri
                             ioExec.execute {
-                                if (extra > 1.01f) cropSaved(uri, extra)
+                                postProcess(uri, extra, filt)
                                 if (!burst) runOnUiThread { showThumb(uri) }
                             }
                         }
@@ -1127,7 +1323,34 @@ class MainActivity : ComponentActivity() {
         return m
     }
 
-    private fun cropSaved(uri: Uri, extra: Float) {
+    private fun clamp255(v: Float): Int =
+        if (v < 0f) 0 else if (v > 255f) 255 else v.toInt()
+
+    private fun applyFilterPixels(bmp: Bitmap, m: FloatArray) {
+        val w = bmp.width
+        val h = bmp.height
+        val row = IntArray(w)
+        for (y in 0 until h) {
+            bmp.getPixels(row, 0, w, 0, y, w, 1)
+            for (x in 0 until w) {
+                val c = row[x]
+                val a = (c shr 24) and 0xFF
+                val r = ((c shr 16) and 0xFF).toFloat()
+                val g = ((c shr 8) and 0xFF).toFloat()
+                val b = (c and 0xFF).toFloat()
+                val nr = clamp255(m[0] * r + m[1] * g + m[2] * b + m[4])
+                val ng = clamp255(m[5] * r + m[6] * g + m[7] * b + m[9])
+                val nb = clamp255(m[10] * r + m[11] * g + m[12] * b + m[14])
+                row[x] = (a shl 24) or (nr shl 16) or (ng shl 8) or nb
+            }
+            bmp.setPixels(row, 0, w, 0, y, w, 1)
+        }
+    }
+
+    // digital-zoom crop + filter, done after the photo is saved
+    private fun postProcess(uri: Uri, extra: Float, filter: Int) {
+        val fm = filterMatrix(filter)
+        if (extra <= 1.01f && fm == null) return
         try {
             var orient = ExifInterface.ORIENTATION_NORMAL
             contentResolver.openInputStream(uri)?.use {
@@ -1136,28 +1359,44 @@ class MainActivity : ComponentActivity() {
                 )
             }
             val pfd = contentResolver.openFileDescriptor(uri, "r") ?: return
-            val dec = BitmapRegionDecoder.newInstance(pfd.fileDescriptor, false) ?: return
+            val dec = BitmapRegionDecoder.newInstance(pfd.fileDescriptor, false)
+            if (dec == null) {
+                pfd.close()
+                return
+            }
             val w = dec.width
             val h = dec.height
-            val cw = (w / extra).toInt().coerceAtLeast(16)
-            val ch = (h / extra).toInt().coerceAtLeast(16)
+            val ex = if (extra > 1.01f) extra else 1f
+            val cw = (w / ex).toInt().coerceAtLeast(16)
+            val ch = (h / ex).toInt().coerceAtLeast(16)
             val l = (w - cw) / 2
             val t = (h - ch) / 2
-            val region = dec.decodeRegion(Rect(l, t, l + cw, t + ch), null)
+            val opts = BitmapFactory.Options()
+            opts.inMutable = true
+            var s = 1
+            if (fm != null) {
+                while (maxOf(cw, ch) / s > 4200) s *= 2
+            }
+            opts.inSampleSize = s
+            val region = dec.decodeRegion(Rect(l, t, l + cw, t + ch), opts)
             dec.recycle()
             pfd.close()
             if (region == null) return
+            var bmp: Bitmap = region
+            if (fm != null) {
+                if (!bmp.isMutable) bmp = bmp.copy(Bitmap.Config.ARGB_8888, true)
+                applyFilterPixels(bmp, fm)
+            }
             val m = matrixFor(orient)
-            val out = if (m != null) {
-                Bitmap.createBitmap(region, 0, 0, region.width, region.height, m, true)
-            } else {
-                region
+            if (m != null) {
+                bmp = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
             }
-            contentResolver.openOutputStream(uri, "wt")?.use {
-                out.compress(Bitmap.CompressFormat.JPEG, 95, it)
-            }
-        } catch (e: Exception) {
-            // original photo already saved, so ignore
+            val bos = ByteArrayOutputStream()
+            bmp.compress(Bitmap.CompressFormat.JPEG, 95, bos)
+            val bytes = bos.toByteArray()
+            contentResolver.openOutputStream(uri, "wt")?.use { it.write(bytes) }
+        } catch (e: Throwable) {
+            // original photo is already saved, so ignore
         }
     }
 
@@ -1169,26 +1408,233 @@ class MainActivity : ComponentActivity() {
                 BitmapFactory.decodeStream(it, null, o)
             }
             if (bmp != null) thumb.setImageBitmap(bmp)
+        } catch (e: Throwable) {
+            // ignore
+        }
+    }
+
+    // ---------- in-app gallery viewer ----------
+
+    private fun queryInto(out: ArrayList<Triple<Long, Uri, Boolean>>, base: Uri, video: Boolean) {
+        val proj = arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DATE_ADDED)
+        val sel: String
+        val args: Array<String>
+        if (Build.VERSION.SDK_INT >= 29) {
+            sel = MediaStore.MediaColumns.RELATIVE_PATH + " LIKE ?"
+            args = arrayOf((if (video) "Movies" else "Pictures") + "/IPhoneCam%")
+        } else {
+            sel = MediaStore.MediaColumns.DISPLAY_NAME + " LIKE ?"
+            args = arrayOf(if (video) "VID_%" else "IMG_%")
+        }
+        try {
+            contentResolver.query(
+                base, proj, sel, args, MediaStore.MediaColumns.DATE_ADDED + " DESC"
+            )?.use { c ->
+                val idCol = c.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
+                val dCol = c.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_ADDED)
+                var n = 0
+                while (c.moveToNext() && n < 200) {
+                    out.add(
+                        Triple(
+                            c.getLong(dCol),
+                            ContentUris.withAppendedId(base, c.getLong(idCol)),
+                            video
+                        )
+                    )
+                    n++
+                }
+            }
         } catch (e: Exception) {
             // ignore
         }
     }
 
-    private fun openGallery() {
-        val u = lastUri
-        if (u == null) {
-            toast("Abhi koi photo nahi hai")
-            return
+    private fun loadItems() {
+        val list = ArrayList<Triple<Long, Uri, Boolean>>()
+        queryInto(list, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, false)
+        queryInto(list, MediaStore.Video.Media.EXTERNAL_CONTENT_URI, true)
+        list.sortByDescending { it.first }
+        items.clear()
+        for (t in list.take(200)) items.add(MediaItem(t.second, t.third))
+    }
+
+    private fun openViewer() {
+        ioExec.execute {
+            loadItems()
+            runOnUiThread {
+                if (items.isEmpty()) {
+                    toast("Abhi koi photo ya video nahi hai")
+                } else {
+                    viewer.visibility = View.VISIBLE
+                    showItem(0)
+                }
+            }
         }
+    }
+
+    private fun closeViewer() {
+        viewToken++
+        viewer.visibility = View.GONE
+        viewImg.setImageDrawable(null)
+    }
+
+    private fun showItem(i: Int) {
+        if (i < 0 || i >= items.size) return
+        viewIndex = i
+        val cur = items[i]
+        viewCount.text = "${i + 1} / ${items.size}"
+        viewPlay.visibility = if (cur.video) View.VISIBLE else View.GONE
+        viewImg.setImageDrawable(null)
+        viewToken++
+        val token = viewToken
+        val maxDim = min(maxOf(root.width, root.height), 2200).coerceAtLeast(800)
+        ioExec.execute {
+            val bmp = if (cur.video) videoFrame(cur.uri) else decodeForView(cur.uri, maxDim)
+            runOnUiThread {
+                if (token == viewToken && bmp != null) viewImg.setImageBitmap(bmp)
+            }
+        }
+    }
+
+    private fun decodeForView(uri: Uri, maxDim: Int): Bitmap? {
+        return try {
+            val b = BitmapFactory.Options()
+            b.inJustDecodeBounds = true
+            contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, b) }
+            var s = 1
+            val longest = maxOf(b.outWidth, b.outHeight)
+            while (longest / s > maxDim) s *= 2
+            val o = BitmapFactory.Options()
+            o.inSampleSize = s
+            val bmp = contentResolver.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it, null, o)
+            }
+            if (bmp == null) {
+                null
+            } else {
+                var orient = ExifInterface.ORIENTATION_NORMAL
+                contentResolver.openInputStream(uri)?.use {
+                    orient = ExifInterface(it).getAttributeInt(
+                        ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL
+                    )
+                }
+                val m = matrixFor(orient)
+                if (m != null) {
+                    Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+                } else {
+                    bmp
+                }
+            }
+        } catch (e: Throwable) {
+            null
+        }
+    }
+
+    private fun videoFrame(uri: Uri): Bitmap? {
+        val r = MediaMetadataRetriever()
+        return try {
+            r.setDataSource(this, uri)
+            val f = r.getFrameAtTime(0)
+            val rot = r.extractMetadata(
+                MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION
+            )?.toIntOrNull() ?: 0
+            if (f != null && rot != 0) {
+                val m = Matrix()
+                m.postRotate(rot.toFloat())
+                Bitmap.createBitmap(f, 0, 0, f.width, f.height, m, true)
+            } else {
+                f
+            }
+        } catch (e: Throwable) {
+            null
+        } finally {
+            try {
+                r.release()
+            } catch (e: Exception) {
+                // ignore
+            }
+        }
+    }
+
+    private fun playCurrent() {
+        if (viewIndex < 0 || viewIndex >= items.size) return
+        val cur = items[viewIndex]
         try {
             val i = Intent(Intent.ACTION_VIEW)
-            i.setDataAndType(u, contentResolver.getType(u))
+            i.setDataAndType(cur.uri, contentResolver.getType(cur.uri) ?: "video/*")
             i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             startActivity(i)
         } catch (e: ActivityNotFoundException) {
-            toast("Gallery nahi khuli")
+            toast("Video player nahi mila")
         }
     }
+
+    private fun shareCurrent() {
+        if (viewIndex < 0 || viewIndex >= items.size) return
+        val cur = items[viewIndex]
+        try {
+            val i = Intent(Intent.ACTION_SEND)
+            i.type = contentResolver.getType(cur.uri) ?: (if (cur.video) "video/*" else "image/*")
+            i.putExtra(Intent.EXTRA_STREAM, cur.uri)
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            startActivity(Intent.createChooser(i, "Share"))
+        } catch (e: Exception) {
+            toast("Share nahi ho paya")
+        }
+    }
+
+    private fun editCurrent() {
+        if (viewIndex < 0 || viewIndex >= items.size) return
+        val cur = items[viewIndex]
+        try {
+            val i = Intent(Intent.ACTION_EDIT)
+            i.setDataAndType(
+                cur.uri,
+                contentResolver.getType(cur.uri) ?: (if (cur.video) "video/*" else "image/*")
+            )
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+            startActivity(Intent.createChooser(i, "Edit"))
+        } catch (e: Exception) {
+            toast("Is phone mein edit app nahi mili")
+        }
+    }
+
+    private fun deleteCurrent() {
+        if (viewIndex < 0 || viewIndex >= items.size) return
+        val cur = items[viewIndex]
+        if (Build.VERSION.SDK_INT >= 30) {
+            try {
+                val pi = MediaStore.createDeleteRequest(contentResolver, listOf(cur.uri))
+                deleteLauncher.launch(IntentSenderRequest.Builder(pi.intentSender).build())
+            } catch (e: Exception) {
+                toast("Delete nahi ho paya, gallery se karo")
+            }
+        } else {
+            try {
+                contentResolver.delete(cur.uri, null, null)
+                afterDelete()
+            } catch (e: Exception) {
+                toast("Delete nahi ho paya, gallery se karo")
+            }
+        }
+    }
+
+    private fun afterDelete() {
+        if (viewIndex < 0 || viewIndex >= items.size) return
+        val gone = items.removeAt(viewIndex)
+        if (gone.uri == lastUri) {
+            lastUri = null
+            thumb.setImageDrawable(null)
+        }
+        if (items.isEmpty()) {
+            closeViewer()
+        } else {
+            if (viewIndex >= items.size) viewIndex = items.size - 1
+            showItem(viewIndex)
+        }
+    }
+
+    // ---------- video ----------
 
     private fun toggleRecording() {
         val vc = videoCapture ?: return
