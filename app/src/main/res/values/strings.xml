@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="sc_photo">Photo</string>
+    <string name="sc_video">Video</string>
+    <string name="sc_selfie">Selfie</string>
+</resources>
