@@ -7,7 +7,6 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.BitmapRegionDecoder
@@ -24,11 +23,14 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
+import android.util.Rational
 import android.view.GestureDetector
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
+import android.view.Surface
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
@@ -36,17 +38,19 @@ import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.AspectRatio
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
+import androidx.camera.core.UseCaseGroup
+import androidx.camera.core.ViewPort
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.FallbackStrategy
 import androidx.camera.video.MediaStoreOutputOptions
@@ -62,9 +66,12 @@ import androidx.exifinterface.media.ExifInterface
 import java.text.SimpleDateFormat
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.min
-import kotlin.math.pow
+import kotlin.math.roundToInt
+import kotlin.math.sin
 
 class MainActivity : ComponentActivity() {
 
@@ -76,13 +83,17 @@ class MainActivity : ComponentActivity() {
     private lateinit var previewView: PreviewView
     private lateinit var gridOverlay: GridOverlay
     private lateinit var focusBox: View
-    private lateinit var zoomLabel: TextView
-    private lateinit var zoomSeek: SeekBar
+    private lateinit var expView: ExposureView
+    private lateinit var zoomDial: ZoomDialView
+    private lateinit var bottomPanel: LinearLayout
+    private lateinit var chipRow: LinearLayout
     private lateinit var countdownText: TextView
+    private lateinit var recTimer: TextView
     private lateinit var shutter: ShutterView
     private lateinit var thumb: ImageView
     private lateinit var flashBtn: TextView
     private lateinit var timerBtn: TextView
+    private lateinit var ratioBtn: TextView
     private lateinit var gridBtn: TextView
     private lateinit var photoLabel: TextView
     private lateinit var videoLabel: TextView
@@ -97,16 +108,18 @@ class MainActivity : ComponentActivity() {
     private var videoMode = false
     private var flashMode = 0
     private var timerSecs = 0
+    private var aspectMode = 0
     private var totalZoom = 1f
     private var lastUri: Uri? = null
     private var countToken = 0
-    private var updatingSeek = false
-    private var seeking = false
+    private var dialTouching = false
     private var zoomAnim: ValueAnimator? = null
 
-    private val hideZoomUi = Runnable {
-        zoomSeek.visibility = View.GONE
-        zoomLabel.visibility = View.INVISIBLE
+    private val hideDial = Runnable {
+        if (!dialTouching) zoomDial.visibility = View.GONE
+    }
+    private val hideExposure = Runnable {
+        expView.visibility = View.GONE
     }
 
     private val permLauncher = registerForActivityResult(
@@ -143,6 +156,14 @@ class MainActivity : ComponentActivity() {
         recording?.stop()
     }
 
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
+            if (event == null || event.repeatCount == 0) onShutter()
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
     // ---------- helpers ----------
 
     private fun hasCameraPermission() =
@@ -169,6 +190,12 @@ class MainActivity : ComponentActivity() {
         g.setColor(color)
         return g
     }
+
+    private fun fmtZoom(v: Float) = v.toInt().toString() + "x"
+
+    private fun fmtCur(z: Float) =
+        if (z < 10f) String.format(Locale.US, "%.1fx", z)
+        else String.format(Locale.US, "%.0fx", z)
 
     // ---------- UI ----------
 
@@ -221,6 +248,15 @@ class MainActivity : ComponentActivity() {
         focusBox.visibility = View.GONE
         root.addView(focusBox, FrameLayout.LayoutParams(dp(72), dp(72)))
 
+        expView = ExposureView(this)
+        expView.visibility = View.GONE
+        expView.onChange = { f -> onExposureFrac(f) }
+        expView.onTouching = { t ->
+            handler.removeCallbacks(hideExposure)
+            if (!t) handler.postDelayed(hideExposure, 3000)
+        }
+        root.addView(expView, FrameLayout.LayoutParams(dp(40), dp(150)))
+
         // top bar
         val top = LinearLayout(this)
         top.orientation = LinearLayout.HORIZONTAL
@@ -228,9 +264,11 @@ class MainActivity : ComponentActivity() {
         top.setBackgroundColor(0x99000000.toInt())
         flashBtn = label("", 14f, true)
         timerBtn = label("", 14f, true)
+        ratioBtn = label("", 14f, true)
         gridBtn = label("GRID", 14f, true)
         top.addView(flashBtn, LinearLayout.LayoutParams(0, dp(48), 1f))
         top.addView(timerBtn, LinearLayout.LayoutParams(0, dp(48), 1f))
+        top.addView(ratioBtn, LinearLayout.LayoutParams(0, dp(48), 1f))
         top.addView(gridBtn, LinearLayout.LayoutParams(0, dp(48), 1f))
         root.addView(top, FrameLayout.LayoutParams(match, wrap, Gravity.TOP))
 
@@ -248,57 +286,39 @@ class MainActivity : ComponentActivity() {
             }
             updateTopLabels()
         }
+        ratioBtn.setOnClickListener {
+            if (videoMode || recording != null) return@setOnClickListener
+            aspectMode = (aspectMode + 1) % 3
+            updateTopLabels()
+            bindCamera()
+        }
         gridBtn.setOnClickListener {
             gridOverlay.visibility =
                 if (gridOverlay.visibility == View.VISIBLE) View.GONE else View.VISIBLE
             updateTopLabels()
         }
 
-        // zoom label + slider
-        zoomLabel = label("1.0x", 14f, true)
-        zoomLabel.setTextColor(yellow)
-        zoomLabel.visibility = View.INVISIBLE
+        // recording timer
+        recTimer = label("● 00:00", 14f, true)
+        recTimer.setBackgroundColor(0xCCFF3B30.toInt())
+        recTimer.setPadding(dp(12), dp(4), dp(12), dp(4))
+        recTimer.visibility = View.GONE
+        val rtLp = FrameLayout.LayoutParams(wrap, wrap, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
+        rtLp.topMargin = dp(60)
+        root.addView(recTimer, rtLp)
 
-        zoomSeek = SeekBar(this)
-        zoomSeek.max = 1000
-        zoomSeek.visibility = View.GONE
-        zoomSeek.progressTintList = ColorStateList.valueOf(yellow)
-        zoomSeek.thumbTintList = ColorStateList.valueOf(Color.WHITE)
-        zoomSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
-                if (fromUser && !updatingSeek) {
-                    zoomAnim?.cancel()
-                    setZoom(0.5f * 100f.pow(p / 1000f))
-                }
-            }
-
-            override fun onStartTrackingTouch(sb: SeekBar?) {
-                seeking = true
-                handler.removeCallbacks(hideZoomUi)
-            }
-
-            override fun onStopTrackingTouch(sb: SeekBar?) {
-                seeking = false
-                scheduleHide()
-            }
-        })
-
-        // zoom chips
-        val chipRow = LinearLayout(this)
+        // zoom chips (1x, 3x, 5x)
+        chipRow = LinearLayout(this)
         chipRow.orientation = LinearLayout.HORIZONTAL
         chipRow.gravity = Gravity.CENTER
-        val defs = listOf(
-            Pair(".5", 0.5f), Pair("1x", 1f), Pair("2", 2f),
-            Pair("5", 5f), Pair("10", 10f), Pair("50", 50f)
-        )
-        for (d in defs) {
-            val c = label(d.first, 13f, true)
+        for (v in listOf(1f, 3f, 5f)) {
+            val c = label(fmtZoom(v), 12f, true)
             c.background = circleBg(0x66333333)
-            c.setOnClickListener { animateZoom(d.second) }
-            val lp = LinearLayout.LayoutParams(dp(42), dp(42))
-            lp.setMargins(dp(5), dp(4), dp(5), dp(4))
+            c.setOnTouchListener(chipTouch(v))
+            val lp = LinearLayout.LayoutParams(dp(46), dp(46))
+            lp.setMargins(dp(8), dp(4), dp(8), dp(4))
             chipRow.addView(c, lp)
-            chips.add(Pair(c, d.second))
+            chips.add(Pair(c, v))
         }
 
         // mode row
@@ -350,17 +370,27 @@ class MainActivity : ComponentActivity() {
         shutterRow.addView(shutter, LinearLayout.LayoutParams(dp(78), dp(78)))
         shutterRow.addView(rightBox, LinearLayout.LayoutParams(0, dp(84), 1f))
 
-        val bottom = LinearLayout(this)
-        bottom.orientation = LinearLayout.VERTICAL
-        bottom.gravity = Gravity.CENTER_HORIZONTAL
-        bottom.setBackgroundColor(0x99000000.toInt())
-        bottom.setPadding(dp(16), dp(6), dp(16), dp(14))
-        bottom.addView(zoomLabel)
-        bottom.addView(zoomSeek, LinearLayout.LayoutParams(match, wrap))
-        bottom.addView(chipRow)
-        bottom.addView(modeRow)
-        bottom.addView(shutterRow, LinearLayout.LayoutParams(match, wrap))
-        root.addView(bottom, FrameLayout.LayoutParams(match, wrap, Gravity.BOTTOM))
+        bottomPanel = LinearLayout(this)
+        bottomPanel.orientation = LinearLayout.VERTICAL
+        bottomPanel.gravity = Gravity.CENTER_HORIZONTAL
+        bottomPanel.setBackgroundColor(0x99000000.toInt())
+        bottomPanel.setPadding(dp(16), dp(6), dp(16), dp(14))
+        bottomPanel.addView(chipRow)
+        bottomPanel.addView(modeRow)
+        bottomPanel.addView(shutterRow, LinearLayout.LayoutParams(match, wrap))
+        root.addView(bottomPanel, FrameLayout.LayoutParams(match, wrap, Gravity.BOTTOM))
+
+        // iPhone-style zoom dial (hold a zoom button to open)
+        zoomDial = ZoomDialView(this)
+        zoomDial.visibility = View.GONE
+        zoomDial.onDrag = { dx -> dialDrag(dx) }
+        zoomDial.onTouching = { t ->
+            dialTouching = t
+            handler.removeCallbacks(hideDial)
+            if (!t) scheduleHideDial()
+        }
+        root.addView(zoomDial, FrameLayout.LayoutParams(match, dp(100), Gravity.BOTTOM))
+        bottomPanel.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> positionDial() }
 
         countdownText = label("", 96f, true)
         countdownText.visibility = View.GONE
@@ -368,7 +398,16 @@ class MainActivity : ComponentActivity() {
 
         photoLabel.setTextColor(yellow)
         updateTopLabels()
-        highlightChips()
+        updateChips()
+    }
+
+    private fun positionDial() {
+        val lp = zoomDial.layoutParams as FrameLayout.LayoutParams
+        val m = bottomPanel.height - chipRow.bottom
+        if (lp.bottomMargin != m) {
+            lp.bottomMargin = m
+            zoomDial.layoutParams = lp
+        }
     }
 
     private fun updateTopLabels() {
@@ -380,6 +419,13 @@ class MainActivity : ComponentActivity() {
         flashBtn.setTextColor(if (flashMode == 0) Color.WHITE else yellow)
         timerBtn.text = if (timerSecs == 0) "⏱ OFF" else "⏱ ${timerSecs}s"
         timerBtn.setTextColor(if (timerSecs == 0) Color.WHITE else yellow)
+        ratioBtn.text = if (videoMode) "16:9" else when (aspectMode) {
+            1 -> "16:9"
+            2 -> "1:1"
+            else -> "4:3"
+        }
+        ratioBtn.alpha = if (videoMode) 0.4f else 1f
+        ratioBtn.setTextColor(if (!videoMode && aspectMode != 0) yellow else Color.WHITE)
         gridBtn.setTextColor(if (gridOverlay.visibility == View.VISIBLE) yellow else Color.WHITE)
     }
 
@@ -395,6 +441,7 @@ class MainActivity : ComponentActivity() {
         photoLabel.setTextColor(if (video) Color.WHITE else yellow)
         videoLabel.setTextColor(if (video) yellow else Color.WHITE)
         shutter.update(video, false)
+        updateTopLabels()
         bindCamera()
     }
 
@@ -413,17 +460,34 @@ class MainActivity : ComponentActivity() {
         return try {
             p.unbindAll()
             val selector = CameraSelector.Builder().requireLensFacing(lensFacing).build()
-            val preview = Preview.Builder().build()
-            preview.setSurfaceProvider(previewView.surfaceProvider)
+            val rot = previewView.display?.rotation ?: Surface.ROTATION_0
             if (!videoMode) {
+                val ar = if (aspectMode == 1) AspectRatio.RATIO_16_9 else AspectRatio.RATIO_4_3
+                val preview = Preview.Builder().setTargetAspectRatio(ar).build()
+                preview.setSurfaceProvider(previewView.surfaceProvider)
                 val ic = ImageCapture.Builder()
+                    .setTargetAspectRatio(ar)
                     .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
                     .setFlashMode(flashConst())
                     .build()
+                val ratio = when (aspectMode) {
+                    1 -> Rational(9, 16)
+                    2 -> Rational(1, 1)
+                    else -> Rational(3, 4)
+                }
+                val group = UseCaseGroup.Builder()
+                    .setViewPort(ViewPort.Builder(ratio, rot).build())
+                    .addUseCase(preview)
+                    .addUseCase(ic)
+                    .build()
                 imageCapture = ic
                 videoCapture = null
-                camera = p.bindToLifecycle(this, selector, preview, ic)
+                camera = p.bindToLifecycle(this, selector, group)
             } else {
+                val preview = Preview.Builder()
+                    .setTargetAspectRatio(AspectRatio.RATIO_16_9)
+                    .build()
+                preview.setSurfaceProvider(previewView.surfaceProvider)
                 val recorder = Recorder.Builder()
                     .setQualitySelector(
                         QualitySelector.from(
@@ -438,7 +502,8 @@ class MainActivity : ComponentActivity() {
                 camera = p.bindToLifecycle(this, selector, preview, vc)
             }
             camera?.cameraControl?.enableTorch(videoMode && flashMode == 2)
-            setZoom(totalZoom, false)
+            expView.visibility = View.GONE
+            setZoom(totalZoom)
             true
         } catch (e: Exception) {
             toast("Camera start nahi hua")
@@ -462,7 +527,7 @@ class MainActivity : ComponentActivity() {
 
     // ---------- zoom ----------
 
-    private fun setZoom(z: Float, showUi: Boolean = true) {
+    private fun setZoom(z: Float) {
         val zs = camera?.cameraInfo?.zoomState?.value
         val hwMin = zs?.minZoomRatio ?: 1f
         val hwMax = zs?.maxZoomRatio ?: 1f
@@ -474,38 +539,30 @@ class MainActivity : ComponentActivity() {
         val extra = totalZoom / hw
         previewView.scaleX = extra
         previewView.scaleY = extra
-        highlightChips()
-        if (showUi) refreshZoomUi()
+        zoomDial.zoom = totalZoom
+        updateChips()
     }
 
-    private fun refreshZoomUi() {
-        zoomLabel.text = String.format(Locale.US, "%.1fx", totalZoom)
-        zoomLabel.visibility = View.VISIBLE
-        zoomSeek.visibility = View.VISIBLE
-        updatingSeek = true
-        val prog = (ln(totalZoom / 0.5f) / ln(100f) * 1000f).toInt().coerceIn(0, 1000)
-        zoomSeek.progress = prog
-        updatingSeek = false
-        if (!seeking) scheduleHide()
-    }
-
-    private fun scheduleHide() {
-        handler.removeCallbacks(hideZoomUi)
-        handler.postDelayed(hideZoomUi, 2000)
-    }
-
-    private fun highlightChips() {
+    private fun updateChips() {
         var best = 0
         var bd = Float.MAX_VALUE
         for (i in chips.indices) {
-            val d = abs(ln(totalZoom / chips[i].second))
-            if (d < bd) {
-                bd = d
+            val dd = abs(ln(totalZoom / chips[i].second))
+            if (dd < bd) {
+                bd = dd
                 best = i
             }
         }
         for (i in chips.indices) {
-            chips[i].first.setTextColor(if (i == best) yellow else Color.WHITE)
+            val tv = chips[i].first
+            val v = chips[i].second
+            if (i == best) {
+                tv.setTextColor(yellow)
+                tv.text = if (abs(totalZoom - v) / v < 0.02f) fmtZoom(v) else fmtCur(totalZoom)
+            } else {
+                tv.setTextColor(Color.WHITE)
+                tv.text = fmtZoom(v)
+            }
         }
     }
 
@@ -518,7 +575,62 @@ class MainActivity : ComponentActivity() {
         a.start()
     }
 
-    // ---------- focus ----------
+    private fun dialDrag(dx: Float) {
+        zoomAnim?.cancel()
+        setZoom(totalZoom * exp(-dx / zoomDial.pxPerLog()))
+    }
+
+    private fun showDial() {
+        handler.removeCallbacks(hideDial)
+        zoomDial.zoom = totalZoom
+        zoomDial.visibility = View.VISIBLE
+        zoomDial.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+    }
+
+    private fun scheduleHideDial() {
+        handler.removeCallbacks(hideDial)
+        handler.postDelayed(hideDial, 2500)
+    }
+
+    private fun chipTouch(value: Float): View.OnTouchListener {
+        return object : View.OnTouchListener {
+            var lastX = 0f
+            var held = false
+            val longRun = Runnable {
+                held = true
+                showDial()
+            }
+
+            override fun onTouch(v: View, ev: MotionEvent): Boolean {
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        lastX = ev.rawX
+                        held = false
+                        handler.postDelayed(longRun, 350)
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        if (held) {
+                            dialDrag(ev.rawX - lastX)
+                            lastX = ev.rawX
+                        } else if (abs(ev.rawX - lastX) > dp(12)) {
+                            handler.removeCallbacks(longRun)
+                        }
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        handler.removeCallbacks(longRun)
+                        if (held) scheduleHideDial() else animateZoom(value)
+                    }
+                    MotionEvent.ACTION_CANCEL -> {
+                        handler.removeCallbacks(longRun)
+                        if (held) scheduleHideDial()
+                    }
+                }
+                return true
+            }
+        }
+    }
+
+    // ---------- focus + exposure ----------
 
     private fun focusAt(x: Float, y: Float, rawX: Float, rawY: Float) {
         val cam = camera ?: return
@@ -526,8 +638,10 @@ class MainActivity : ComponentActivity() {
         cam.cameraControl.startFocusAndMetering(FocusMeteringAction.Builder(point).build())
         val loc = IntArray(2)
         root.getLocationOnScreen(loc)
-        focusBox.translationX = rawX - loc[0] - dp(36)
-        focusBox.translationY = rawY - loc[1] - dp(36)
+        val bx = rawX - loc[0]
+        val by = rawY - loc[1]
+        focusBox.translationX = bx - dp(36)
+        focusBox.translationY = by - dp(36)
         focusBox.animate().cancel()
         focusBox.alpha = 1f
         focusBox.scaleX = 1.3f
@@ -537,6 +651,31 @@ class MainActivity : ComponentActivity() {
             .withEndAction {
                 focusBox.animate().alpha(0f).setStartDelay(900).setDuration(300).start()
             }.start()
+
+        val es = cam.cameraInfo.exposureState
+        if (es.isExposureCompensationSupported) {
+            val r = es.exposureCompensationRange
+            if (r.upper > r.lower) {
+                cam.cameraControl.setExposureCompensationIndex(0)
+                expView.frac = (0 - r.lower).toFloat() / (r.upper - r.lower).toFloat()
+                val ew = dp(40)
+                val eh = dp(150)
+                var ex = bx + dp(36) + dp(8)
+                if (ex + ew > root.width) ex = bx - dp(36) - dp(8) - ew
+                expView.translationX = ex
+                expView.translationY = (by - eh / 2f).coerceIn(0f, (root.height - eh).toFloat())
+                expView.visibility = View.VISIBLE
+                handler.removeCallbacks(hideExposure)
+                handler.postDelayed(hideExposure, 3500)
+            }
+        }
+    }
+
+    private fun onExposureFrac(f: Float) {
+        val cam = camera ?: return
+        val r = cam.cameraInfo.exposureState.exposureCompensationRange
+        val idx = (r.lower + f * (r.upper - r.lower)).roundToInt()
+        cam.cameraControl.setExposureCompensationIndex(idx)
     }
 
     // ---------- shutter / photo / video ----------
@@ -701,9 +840,18 @@ class MainActivity : ComponentActivity() {
         }
         recording = pending.start(ContextCompat.getMainExecutor(this)) { ev ->
             when (ev) {
-                is VideoRecordEvent.Start -> shutter.update(true, true)
+                is VideoRecordEvent.Start -> {
+                    shutter.update(true, true)
+                    recTimer.text = "● 00:00"
+                    recTimer.visibility = View.VISIBLE
+                }
+                is VideoRecordEvent.Status -> {
+                    val s = (ev.recordingStats.recordedDurationNanos / 1_000_000_000L).toInt()
+                    recTimer.text = String.format(Locale.US, "● %02d:%02d", s / 60, s % 60)
+                }
                 is VideoRecordEvent.Finalize -> {
                     recording = null
+                    recTimer.visibility = View.GONE
                     shutter.update(true, false)
                     if (ev.hasError()) {
                         toast("Video save nahi hui")
@@ -765,5 +913,143 @@ class ShutterView(context: Context) : View(context) {
         } else {
             canvas.drawCircle(cx, cy, r * 0.78f, fill)
         }
+    }
+}
+
+class ZoomDialView(context: Context) : View(context) {
+    var zoom = 1f
+        set(v) {
+            field = v
+            invalidate()
+        }
+    var onDrag: ((Float) -> Unit)? = null
+    var onTouching: ((Boolean) -> Unit)? = null
+
+    private val d = resources.displayMetrics.density
+    private val bgP = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val tickP = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val textP = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val valP = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val ticks = floatArrayOf(
+        0.5f, 0.6f, 0.7f, 0.8f, 0.9f, 1f, 1.2f, 1.4f, 1.6f, 1.8f, 2f, 2.5f, 3f, 3.5f,
+        4f, 4.5f, 5f, 6f, 7f, 8f, 9f, 10f, 12f, 15f, 20f, 25f, 30f, 40f, 50f
+    )
+    private val labeled = floatArrayOf(0.5f, 1f, 2f, 3f, 5f, 10f, 20f, 50f)
+    private var lastX = 0f
+
+    init {
+        bgP.color = 0xB3202020.toInt()
+        tickP.strokeWidth = 1.5f * d
+        tickP.strokeCap = Paint.Cap.ROUND
+        textP.textAlign = Paint.Align.CENTER
+        textP.textSize = 12f * d
+        textP.color = Color.WHITE
+        textP.typeface = Typeface.DEFAULT_BOLD
+        valP.textAlign = Paint.Align.CENTER
+        valP.textSize = 16f * d
+        valP.color = 0xFFFFD60A.toInt()
+        valP.typeface = Typeface.DEFAULT_BOLD
+    }
+
+    fun pxPerLog(): Float = if (width > 0) width / 3.2f else 300f
+
+    override fun onDraw(canvas: Canvas) {
+        val w = width.toFloat()
+        val r = w * 1.1f
+        val cx = w / 2f
+        val topY = 44f * d
+        val cy = topY + r
+        canvas.drawCircle(cx, cy, r + 30f * d, bgP)
+        val ppl = pxPerLog()
+        for (v in ticks) {
+            val th = ln(v / zoom) * ppl / r
+            if (abs(th) > 0.62f) continue
+            val px = cx + r * sin(th)
+            val py = cy - r * cos(th)
+            val major = labeled.contains(v)
+            canvas.save()
+            canvas.rotate(Math.toDegrees(th.toDouble()).toFloat(), px, py)
+            tickP.color = if (major) Color.WHITE else 0x99FFFFFF.toInt()
+            canvas.drawLine(px, py, px, py + (if (major) 12f else 6f) * d, tickP)
+            if (major) {
+                val t = if (v < 1f) ".5" else v.toInt().toString()
+                canvas.drawText(t, px, py - 6f * d, textP)
+            }
+            canvas.restore()
+        }
+        tickP.color = valP.color
+        canvas.drawLine(cx, topY - 6f * d, cx, topY + 18f * d, tickP)
+        canvas.drawText(String.format(Locale.US, "%.1fx", zoom), cx, topY + 42f * d, valP)
+    }
+
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                lastX = e.rawX
+                onTouching?.invoke(true)
+            }
+            MotionEvent.ACTION_MOVE -> {
+                onDrag?.invoke(e.rawX - lastX)
+                lastX = e.rawX
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                onTouching?.invoke(false)
+            }
+        }
+        return true
+    }
+}
+
+class ExposureView(context: Context) : View(context) {
+    var frac = 0.5f
+        set(v) {
+            field = v.coerceIn(0f, 1f)
+            invalidate()
+        }
+    var onChange: ((Float) -> Unit)? = null
+    var onTouching: ((Boolean) -> Unit)? = null
+
+    private val d = resources.displayMetrics.density
+    private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+
+    init {
+        p.color = 0xFFFFD60A.toInt()
+        p.style = Paint.Style.STROKE
+        p.strokeWidth = 1.5f * d
+        p.strokeCap = Paint.Cap.ROUND
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val cx = width / 2f
+        val pad = 14f * d
+        val ky = pad + (1f - frac) * (height - 2f * pad)
+        canvas.drawLine(cx, 0f, cx, ky - 15f * d, p)
+        canvas.drawLine(cx, ky + 15f * d, cx, height.toFloat(), p)
+        canvas.drawCircle(cx, ky, 6f * d, p)
+        for (i in 0 until 8) {
+            val a = (i * Math.PI / 4.0).toFloat()
+            val c = cos(a)
+            val s = sin(a)
+            canvas.drawLine(
+                cx + c * 9f * d, ky + s * 9f * d,
+                cx + c * 12f * d, ky + s * 12f * d, p
+            )
+        }
+    }
+
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        val pad = 14f * d
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
+                if (e.actionMasked == MotionEvent.ACTION_DOWN) onTouching?.invoke(true)
+                val f = 1f - ((e.y - pad) / (height - 2f * pad)).coerceIn(0f, 1f)
+                frac = f
+                onChange?.invoke(f)
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                onTouching?.invoke(false)
+            }
+        }
+        return true
     }
 }
