@@ -85,6 +85,7 @@ import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
@@ -127,6 +128,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var videoLabel: TextView
     private lateinit var photoLabel: TextView
     private lateinit var squareLabel: TextView
+    private lateinit var aiLabel: TextView
     private lateinit var viewer: FrameLayout
     private lateinit var viewImg: ImageView
     private lateinit var viewPlay: TextView
@@ -153,6 +155,8 @@ class MainActivity : ComponentActivity() {
     private var lensFacing = CameraSelector.LENS_FACING_BACK
     private var videoMode = false
     private var squareMode = false
+    private var aiMode = false
+    private var enhancing = false
     private var videoQuality = 1
     private var flashMode = 0
     private var timerSecs = 0
@@ -447,10 +451,11 @@ class MainActivity : ComponentActivity() {
         val m = sp.getInt("mode", 1)
         videoMode = m == 0
         squareMode = m == 2
+        aiMode = m == 3
     }
 
     private fun savePrefs() {
-        val m = if (videoMode) 0 else if (squareMode) 2 else 1
+        val m = if (videoMode) 0 else if (squareMode) 2 else if (aiMode) 3 else 1
         getSharedPreferences("cam", Context.MODE_PRIVATE).edit()
             .putInt("flash", flashMode)
             .putInt("timer", timerSecs)
@@ -471,16 +476,19 @@ class MainActivity : ComponentActivity() {
             "com.example.iphonecam.PHOTO" -> {
                 videoMode = false
                 squareMode = false
+                aiMode = false
                 lensFacing = CameraSelector.LENS_FACING_BACK
             }
             "com.example.iphonecam.VIDEO" -> {
                 videoMode = true
                 squareMode = false
+                aiMode = false
                 lensFacing = CameraSelector.LENS_FACING_BACK
             }
             "com.example.iphonecam.SELFIE" -> {
                 videoMode = false
                 squareMode = false
+                aiMode = false
                 lensFacing = CameraSelector.LENS_FACING_FRONT
             }
         }
@@ -660,15 +668,19 @@ class MainActivity : ComponentActivity() {
         videoLabel = label("VIDEO", 13f, true)
         photoLabel = label("PHOTO", 13f, true)
         squareLabel = label("SQUARE", 13f, true)
-        videoLabel.setPadding(dp(14), dp(8), dp(14), dp(8))
-        photoLabel.setPadding(dp(14), dp(8), dp(14), dp(8))
-        squareLabel.setPadding(dp(14), dp(8), dp(14), dp(8))
+        aiLabel = label("AI", 13f, true)
+        videoLabel.setPadding(dp(10), dp(8), dp(10), dp(8))
+        photoLabel.setPadding(dp(10), dp(8), dp(10), dp(8))
+        squareLabel.setPadding(dp(10), dp(8), dp(10), dp(8))
+        aiLabel.setPadding(dp(10), dp(8), dp(10), dp(8))
         videoLabel.setOnClickListener { setMode(0) }
         photoLabel.setOnClickListener { setMode(1) }
         squareLabel.setOnClickListener { setMode(2) }
+        aiLabel.setOnClickListener { setMode(3) }
         modeRow.addView(videoLabel)
         modeRow.addView(photoLabel)
         modeRow.addView(squareLabel)
+        modeRow.addView(aiLabel)
 
         // shutter row
         val shutterRow = LinearLayout(this)
@@ -702,7 +714,7 @@ class MainActivity : ComponentActivity() {
                 when (ev.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
                         burstFired = false
-                        if (!videoMode && timerSecs == 0 &&
+                        if (!videoMode && !aiMode && timerSecs == 0 &&
                             countdownText.visibility != View.VISIBLE
                         ) {
                             handler.postDelayed(longRun, 450)
@@ -812,15 +824,19 @@ class MainActivity : ComponentActivity() {
         val vbar = LinearLayout(this)
         vbar.orientation = LinearLayout.HORIZONTAL
         vbar.setBackgroundColor(0x99000000.toInt())
-        val shareB = label("SHARE", 14f, true)
-        val editB = label("EDIT", 14f, true)
-        val delB = label("DELETE", 14f, true)
+        val shareB = label("SHARE", 12f, true)
+        val editB = label("EDIT", 12f, true)
+        val enhB = label("ENHANCE", 12f, true)
+        val delB = label("DELETE", 12f, true)
+        enhB.setTextColor(yellow)
         delB.setTextColor(0xFFFF453A.toInt())
         shareB.setOnClickListener { shareCurrent() }
         editB.setOnClickListener { editCurrent() }
+        enhB.setOnClickListener { enhanceCurrent() }
         delB.setOnClickListener { deleteCurrent() }
         vbar.addView(shareB, LinearLayout.LayoutParams(0, dp(56), 1f))
         vbar.addView(editB, LinearLayout.LayoutParams(0, dp(56), 1f))
+        vbar.addView(enhB, LinearLayout.LayoutParams(0, dp(56), 1.2f))
         vbar.addView(delB, LinearLayout.LayoutParams(0, dp(56), 1f))
         viewer.addView(vbar, FrameLayout.LayoutParams(match, wrap, Gravity.BOTTOM))
 
@@ -1012,8 +1028,11 @@ class MainActivity : ComponentActivity() {
 
     private fun updateModeLabels() {
         videoLabel.setTextColor(if (videoMode) yellow else Color.WHITE)
-        photoLabel.setTextColor(if (!videoMode && !squareMode) yellow else Color.WHITE)
+        photoLabel.setTextColor(
+            if (!videoMode && !squareMode && !aiMode) yellow else Color.WHITE
+        )
         squareLabel.setTextColor(if (squareMode) yellow else Color.WHITE)
+        aiLabel.setTextColor(if (aiMode) yellow else Color.WHITE)
     }
 
     private fun updateTopLabels() {
@@ -1055,15 +1074,18 @@ class MainActivity : ComponentActivity() {
         if (recording != null || bursting) return
         val v = m == 0
         val s = m == 2
-        if (v == videoMode && s == squareMode) return
+        val a = m == 3
+        if (v == videoMode && s == squareMode && a == aiMode) return
         videoMode = v
         squareMode = s
+        aiMode = a
         updateModeLabels()
         shutter.update(v, false)
         updateTopLabels()
         applyPreviewFilter()
         applyFrame()
         bindCamera()
+        if (a) toast("AI mode: photo apne aap enhance hogi")
     }
 
     // ---------- camera ----------
@@ -1423,7 +1445,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startBurst() {
-        if (videoMode || imageCapture == null || bursting) return
+        if (videoMode || aiMode || imageCapture == null || bursting) return
         bursting = true
         burstCount = 0
         shutter.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
@@ -1455,6 +1477,7 @@ class MainActivity : ComponentActivity() {
         ).setMetadata(md).build()
         val extra = previewView.scaleX
         val filt = if (videoMode) 0 else filterMode
+        val enh = aiMode && !videoMode && !burst
         pendingSaves++
         try {
             ic.takePicture(
@@ -1464,11 +1487,12 @@ class MainActivity : ComponentActivity() {
                     override fun onImageSaved(r: ImageCapture.OutputFileResults) {
                         pendingSaves--
                         if (flashed) screenFlash(false)
+                        if (enh) toast("AI enhance ho raha hai...")
                         val uri = r.savedUri
                         if (uri != null) {
                             lastUri = uri
                             ioExec.execute {
-                                postProcess(uri, extra, filt)
+                                postProcess(uri, extra, filt, enh)
                                 if (!burst) runOnUiThread { showThumb(uri) }
                             }
                         }
@@ -1543,10 +1567,144 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    // digital-zoom crop + filter, done after the photo is saved
-    private fun postProcess(uri: Uri, extra: Float, filter: Int) {
+    // ---------- Smart Enhance (offline) ----------
+
+    private fun lumOf(src: IntArray, dst: IntArray) {
+        for (i in src.indices) {
+            val c = src[i]
+            dst[i] = (((c shr 16) and 0xFF) * 77 + ((c shr 8) and 0xFF) * 150 + (c and 0xFF) * 29) shr 8
+        }
+    }
+
+    // auto levels + shadow lift + a little contrast + colour boost + sharpening,
+    // small pictures are also made bigger first
+    private fun enhanceBitmap(input: Bitmap): Bitmap {
+        var bmp = input
+        val longest = maxOf(bmp.width, bmp.height)
+        if (longest < 2800) {
+            val f = min(2f, 3200f / longest)
+            if (f > 1.05f) {
+                try {
+                    bmp = Bitmap.createScaledBitmap(
+                        bmp, (bmp.width * f).toInt(), (bmp.height * f).toInt(), true
+                    )
+                } catch (e: Throwable) {
+                    bmp = input
+                }
+            }
+        }
+        if (!bmp.isMutable || bmp.config != Bitmap.Config.ARGB_8888) {
+            bmp = bmp.copy(Bitmap.Config.ARGB_8888, true) ?: return input
+        }
+        val w = bmp.width
+        val h = bmp.height
+
+        // histogram (sampled)
+        val hist = IntArray(256)
+        var count = 0
+        var sum = 0L
+        val srow = IntArray(w)
+        var y0 = 0
+        while (y0 < h) {
+            bmp.getPixels(srow, 0, w, 0, y0, w, 1)
+            var x0 = 0
+            while (x0 < w) {
+                val c = srow[x0]
+                val yv = (((c shr 16) and 0xFF) * 77 + ((c shr 8) and 0xFF) * 150 + (c and 0xFF) * 29) shr 8
+                hist[yv]++
+                count++
+                sum += yv
+                x0 += 3
+            }
+            y0 += 5
+        }
+        if (count == 0) return bmp
+        val mean = sum.toFloat() / count
+        val lowCut = (count * 0.005f).toInt()
+        val highCut = (count * 0.995f).toInt()
+        var lo = 0
+        var acc = 0
+        for (i in 0..255) {
+            acc += hist[i]
+            if (acc > lowCut) {
+                lo = i
+                break
+            }
+        }
+        var hi = 255
+        acc = 0
+        for (i in 0..255) {
+            acc += hist[i]
+            if (acc >= highCut) {
+                hi = i
+                break
+            }
+        }
+
+        // tone curve
+        val range = (hi - lo).coerceAtLeast(1)
+        val stretch = range >= 40
+        val gamma = if (mean < 100f) 0.78f else if (mean < 125f) 0.9f else 1f
+        val lut = IntArray(256)
+        for (v in 0..255) {
+            var x = if (stretch) (v - lo).toFloat() / range else v / 255f
+            x = x.coerceIn(0f, 1f)
+            x = x.pow(gamma)
+            val s = x * x * (3f - 2f * x)
+            x = x * 0.85f + s * 0.15f
+            lut[v] = (x * 255f + 0.5f).toInt().coerceIn(0, 255)
+        }
+
+        val sat = 1.18f
+        val amount = 1.0f
+        val rowCur = IntArray(w)
+        val rowNext = IntArray(w)
+        var lumPrev = IntArray(w)
+        var lumCur = IntArray(w)
+        var lumNext = IntArray(w)
+        val out = IntArray(w)
+        bmp.getPixels(rowCur, 0, w, 0, 0, w, 1)
+        lumOf(rowCur, lumCur)
+        System.arraycopy(lumCur, 0, lumPrev, 0, w)
+        for (y in 0 until h) {
+            if (y + 1 < h) {
+                bmp.getPixels(rowNext, 0, w, 0, y + 1, w, 1)
+            } else {
+                System.arraycopy(rowCur, 0, rowNext, 0, w)
+            }
+            lumOf(rowNext, lumNext)
+            for (x in 0 until w) {
+                val c = rowCur[x]
+                val xl = if (x > 0) x - 1 else x
+                val xr = if (x < w - 1) x + 1 else x
+                val s9 = lumPrev[xl] + lumPrev[x] + lumPrev[xr] +
+                    lumCur[xl] + lumCur[x] + lumCur[xr] +
+                    lumNext[xl] + lumNext[x] + lumNext[xr]
+                var detail = (lumCur[x] - s9 / 9f) * amount
+                if (detail > 24f) detail = 24f else if (detail < -24f) detail = -24f
+                var r = lut[(c shr 16) and 0xFF].toFloat()
+                var g = lut[(c shr 8) and 0xFF].toFloat()
+                var b = lut[c and 0xFF].toFloat()
+                val yl = 0.299f * r + 0.587f * g + 0.114f * b
+                r = yl + (r - yl) * sat + detail
+                g = yl + (g - yl) * sat + detail
+                b = yl + (b - yl) * sat + detail
+                out[x] = (c and -16777216) or (clamp255(r) shl 16) or (clamp255(g) shl 8) or clamp255(b)
+            }
+            bmp.setPixels(out, 0, w, 0, y, w, 1)
+            val t = lumPrev
+            lumPrev = lumCur
+            lumCur = lumNext
+            lumNext = t
+            System.arraycopy(rowNext, 0, rowCur, 0, w)
+        }
+        return bmp
+    }
+
+    // digital-zoom crop + enhance + filter, done after the photo is saved
+    private fun postProcess(uri: Uri, extra: Float, filter: Int, enhance: Boolean) {
         val fm = filterMatrix(filter)
-        if (extra <= 1.01f && fm == null) return
+        if (extra <= 1.01f && fm == null && !enhance) return
         try {
             var orient = ExifInterface.ORIENTATION_NORMAL
             contentResolver.openInputStream(uri)?.use {
@@ -1570,7 +1728,7 @@ class MainActivity : ComponentActivity() {
             val opts = BitmapFactory.Options()
             opts.inMutable = true
             var s = 1
-            if (fm != null) {
+            if (fm != null || enhance) {
                 while (maxOf(cw, ch) / s > 4200) s *= 2
             }
             opts.inSampleSize = s
@@ -1579,6 +1737,7 @@ class MainActivity : ComponentActivity() {
             pfd.close()
             if (region == null) return
             var bmp: Bitmap = region
+            if (enhance) bmp = enhanceBitmap(bmp)
             if (fm != null) {
                 if (!bmp.isMutable) bmp = bmp.copy(Bitmap.Config.ARGB_8888, true)
                 applyFilterPixels(bmp, fm)
@@ -1792,6 +1951,66 @@ class MainActivity : ComponentActivity() {
             startActivity(Intent.createChooser(i, "Edit"))
         } catch (e: Exception) {
             toast("Is phone mein edit app nahi mili")
+        }
+    }
+
+    private fun enhanceToGallery(src: Uri): Uri? {
+        return try {
+            val bmp0 = decodeForView(src, 4200) ?: return null
+            val bmp = enhanceBitmap(bmp0)
+            val cv = ContentValues()
+            cv.put(MediaStore.MediaColumns.DISPLAY_NAME, "IMG_" + stamp() + "_AI")
+            cv.put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+            if (Build.VERSION.SDK_INT >= 29) {
+                cv.put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/IPhoneCam")
+            }
+            val out = contentResolver.insert(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv
+            ) ?: return null
+            contentResolver.openOutputStream(out)?.use {
+                bmp.compress(Bitmap.CompressFormat.JPEG, jpegValue(), it)
+            }
+            out
+        } catch (e: Throwable) {
+            null
+        }
+    }
+
+    private fun enhanceCurrent() {
+        if (viewIndex < 0 || viewIndex >= items.size) return
+        val cur = items[viewIndex]
+        if (cur.video) {
+            toast("Video par enhance nahi chalta")
+            return
+        }
+        if (enhancing) {
+            toast("Ek photo enhance ho rahi hai, thoda ruko")
+            return
+        }
+        enhancing = true
+        toast("AI enhance ho raha hai...")
+        val src = cur.uri
+        ioExec.execute {
+            val saved = enhanceToGallery(src)
+            if (saved != null) loadItems()
+            runOnUiThread {
+                enhancing = false
+                if (saved == null) {
+                    toast("Enhance nahi ho paya")
+                } else {
+                    toast("Enhanced photo gallery mein save ho gayi")
+                    lastUri = saved
+                    showThumb(saved)
+                    var idx = 0
+                    for (i in items.indices) {
+                        if (items[i].uri == saved) {
+                            idx = i
+                            break
+                        }
+                    }
+                    if (viewer.visibility == View.VISIBLE && items.isNotEmpty()) showItem(idx)
+                }
+            }
         }
     }
 
