@@ -724,6 +724,17 @@ class MainActivity : ComponentActivity() {
                 when (ev.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
                         burstFired = false
+                        // Instant press feedback: the user should feel the shutter respond
+                        // before the camera finishes saving the JPEG.
+                        shutter.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                        shutter.animate().cancel()
+                        shutter.animate()
+                            .scaleX(0.88f).scaleY(0.88f)
+                            .setDuration(65)
+                            .withEndAction {
+                                shutter.animate().scaleX(1f).scaleY(1f).setDuration(85).start()
+                            }
+                            .start()
                         if (!videoMode && !aiMode && timerSecs == 0 &&
                             countdownText.visibility != View.VISIBLE
                         ) {
@@ -1424,7 +1435,6 @@ class MainActivity : ComponentActivity() {
     // ---------- shutter / photo / burst / video ----------
 
     private fun onShutter() {
-        shutter.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
         if (videoMode) {
             toggleRecording()
             return
@@ -1458,10 +1468,28 @@ class MainActivity : ComponentActivity() {
         SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(System.currentTimeMillis())
 
     private fun screenFlash(on: Boolean) {
+        flashOverlay.animate().cancel()
+        flashOverlay.alpha = 1f
         flashOverlay.visibility = if (on) View.VISIBLE else View.GONE
         val lp = window.attributes
         lp.screenBrightness = if (on) 1f else WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
         window.attributes = lp
+    }
+
+    // Brief visual confirmation when the camera receives a photo-capture request.
+    // This is silent and does not wait for JPEG saving or thumbnail processing.
+    private fun showCaptureFeedback() {
+        flashOverlay.animate().cancel()
+        flashOverlay.alpha = 0.78f
+        flashOverlay.visibility = View.VISIBLE
+        flashOverlay.animate()
+            .alpha(0f)
+            .setDuration(105)
+            .withEndAction {
+                flashOverlay.visibility = View.GONE
+                flashOverlay.alpha = 1f
+            }
+            .start()
     }
 
     private fun takePhoto() {
@@ -1493,6 +1521,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun capture(ic: ImageCapture, flashed: Boolean, burst: Boolean) {
+        // The front-camera screen flash is already the visual confirmation in that mode.
+        if (!flashed) showCaptureFeedback()
         if (soundOn) sound.play(MediaActionSound.SHUTTER_CLICK)
         val cv = ContentValues()
         cv.put(MediaStore.MediaColumns.DISPLAY_NAME, "IMG_" + stamp() + "_" + burstCount)
