@@ -2,6 +2,7 @@ package com.example.iphonecam
 
 import android.Manifest
 import android.animation.ValueAnimator
+import android.app.ActivityManager
 import android.content.ActivityNotFoundException
 import android.content.ContentUris
 import android.content.ContentValues
@@ -76,6 +77,8 @@ import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import androidx.exifinterface.media.ExifInterface
 import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.concurrent.Executors
@@ -88,6 +91,8 @@ import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import org.tensorflow.lite.DataType
+import org.tensorflow.lite.Interpreter
 
 class MediaItem(val uri: Uri, val video: Boolean)
 
@@ -98,6 +103,7 @@ class MainActivity : ComponentActivity() {
     private val handler = Handler(Looper.getMainLooper())
     private val sound = MediaActionSound()
     private val ioExec = Executors.newSingleThreadExecutor()
+    private val aiExec = Executors.newSingleThreadExecutor()
     private val dialTicks = floatArrayOf(
         0.5f, 0.6f, 0.7f, 0.8f, 0.9f, 1f, 1.2f, 1.4f, 1.6f, 1.8f, 2f, 2.5f, 3f, 3.5f,
         4f, 4.5f, 5f, 6f, 7f, 8f, 9f, 10f, 12f, 15f, 20f, 25f, 30f, 40f, 50f
@@ -138,6 +144,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var mirRow: TextView
     private lateinit var jpgRow: TextView
     private lateinit var stabRow: TextView
+    private lateinit var aiRow: TextView
     private val chips = ArrayList<Pair<TextView, Float>>()
     private val items = ArrayList<MediaItem>()
 
@@ -148,6 +155,8 @@ class MainActivity : ComponentActivity() {
     private var recording: Recording? = null
     private var sensorManager: SensorManager? = null
     private var orientationListener: OrientationEventListener? = null
+    private var sr: SuperRes? = null
+    private var aiWarned = false
     private var devRotation = -1
     private var gx = 0f
     private var gy = 0f
@@ -299,6 +308,7 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
         sound.release()
         ioExec.shutdown()
+        aiExec.shutdown()
     }
 
     @Suppress("DEPRECATION")
@@ -628,7 +638,7 @@ class MainActivity : ComponentActivity() {
         }
         setBtn.setOnClickListener { openSettings() }
 
-        // recording / burst badge
+        // recording / burst / AI badge
         recTimer = label("● 00:00", 14f, true)
         recTimer.setBackgroundColor(0xCCFF3B30.toInt())
         recTimer.setPadding(dp(12), dp(4), dp(12), dp(4))
@@ -894,6 +904,7 @@ class MainActivity : ComponentActivity() {
         mirRow = settingRow()
         jpgRow = settingRow()
         stabRow = settingRow()
+        aiRow = settingRow()
 
         sndRow.setOnClickListener {
             soundOn = !soundOn
@@ -917,11 +928,29 @@ class MainActivity : ComponentActivity() {
             savePrefs()
             if (recording == null && videoMode) bindCamera()
         }
+        aiRow.setOnClickListener {
+            toast("AI model check ho raha hai...")
+            aiExec.execute {
+                var s = sr
+                if (s == null) {
+                    s = SuperRes(this)
+                    sr = s
+                }
+                s.failed = false
+                val ok = s.load()
+                val msg = if (ok) "AI model OK: " + s.describe()
+                else "AI model nahi chala: " + s.failMsg
+                runOnUiThread {
+                    Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
 
         box.addView(sndRow, LinearLayout.LayoutParams(match, dp(52)))
         box.addView(mirRow, LinearLayout.LayoutParams(match, dp(52)))
         box.addView(jpgRow, LinearLayout.LayoutParams(match, dp(52)))
         box.addView(stabRow, LinearLayout.LayoutParams(match, dp(52)))
+        box.addView(aiRow, LinearLayout.LayoutParams(match, dp(52)))
 
         val close = label("CLOSE", 15f, true)
         close.setTextColor(yellow)
@@ -942,6 +971,7 @@ class MainActivity : ComponentActivity() {
             else -> "HIGH"
         }
         stabRow.text = "Video stabilization: " + (if (videoStab) "ON" else "OFF")
+        aiRow.text = "AI model: tap karke check karo"
     }
 
     private fun openSettings() {
@@ -1487,13 +1517,19 @@ class MainActivity : ComponentActivity() {
                     override fun onImageSaved(r: ImageCapture.OutputFileResults) {
                         pendingSaves--
                         if (flashed) screenFlash(false)
-                        if (enh) toast("AI enhance ho raha hai...")
+                        if (enh) toast("AI enhance ho raha hai, thoda ruko...")
                         val uri = r.savedUri
                         if (uri != null) {
                             lastUri = uri
-                            ioExec.execute {
+                            val exec = if (enh) aiExec else ioExec
+                            exec.execute {
                                 postProcess(uri, extra, filt, enh)
-                                if (!burst) runOnUiThread { showThumb(uri) }
+                                runOnUiThread {
+                                    if (enh && recording == null && !bursting) {
+                                        recTimer.visibility = View.GONE
+                                    }
+                                    if (!burst) showThumb(uri)
+                                }
                             }
                         }
                         if (burst && !bursting && pendingSaves <= 0) {
@@ -1567,7 +1603,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    // ---------- Smart Enhance (offline) ----------
+    // ---------- Smart Enhance (classic) + AI model enhance ----------
 
     private fun lumOf(src: IntArray, dst: IntArray) {
         for (i in src.indices) {
@@ -1576,12 +1612,15 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    // auto levels + shadow lift + a little contrast + colour boost + sharpening,
-    // small pictures are also made bigger first
-    private fun enhanceBitmap(input: Bitmap): Bitmap {
+    // auto levels + shadow lift + a little contrast + colour boost + sharpening
+    private fun enhanceBitmap(
+        input: Bitmap,
+        allowUpscale: Boolean = true,
+        amount: Float = 1.0f
+    ): Bitmap {
         var bmp = input
         val longest = maxOf(bmp.width, bmp.height)
-        if (longest < 2800) {
+        if (allowUpscale && longest < 2800) {
             val f = min(2f, 3200f / longest)
             if (f > 1.05f) {
                 try {
@@ -1656,7 +1695,6 @@ class MainActivity : ComponentActivity() {
         }
 
         val sat = 1.18f
-        val amount = 1.0f
         val rowCur = IntArray(w)
         val rowNext = IntArray(w)
         var lumPrev = IntArray(w)
@@ -1701,6 +1739,60 @@ class MainActivity : ComponentActivity() {
         return bmp
     }
 
+    private fun maxWork(): Int {
+        val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        val mc = am.memoryClass
+        return if (mc >= 256) 1024 else if (mc >= 192) 896 else 640
+    }
+
+    private fun aiProgress(pct: Int) {
+        runOnUiThread {
+            recTimer.text = "● AI $pct%"
+            recTimer.visibility = View.VISIBLE
+            if (viewer.visibility == View.VISIBLE) viewCount.text = "AI $pct%"
+        }
+    }
+
+    // real AI (Real-ESRGAN model in assets); falls back to Smart Enhance if the model fails
+    private fun aiEnhance(input: Bitmap, progress: (Int) -> Unit): Bitmap {
+        try {
+            var s = sr
+            if (s == null) {
+                s = SuperRes(this)
+                sr = s
+            }
+            if (s.load()) {
+                val mw = maxWork()
+                var small = input
+                val longest = maxOf(input.width, input.height)
+                if (longest > mw) {
+                    val f = mw.toFloat() / longest
+                    small = Bitmap.createScaledBitmap(
+                        input,
+                        (input.width * f).roundToInt().coerceAtLeast(16),
+                        (input.height * f).roundToInt().coerceAtLeast(16),
+                        true
+                    )
+                }
+                val big = s.upscale(small, progress)
+                if (big != null) return enhanceBitmap(big, false, 0.5f)
+            } else if (!aiWarned) {
+                aiWarned = true
+                val why = s.failMsg
+                runOnUiThread {
+                    Toast.makeText(
+                        this,
+                        "AI model nahi chala (" + why + "), Smart Enhance chala",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        } catch (t: Throwable) {
+            // fall through to Smart Enhance
+        }
+        return enhanceBitmap(input)
+    }
+
     // digital-zoom crop + enhance + filter, done after the photo is saved
     private fun postProcess(uri: Uri, extra: Float, filter: Int, enhance: Boolean) {
         val fm = filterMatrix(filter)
@@ -1728,7 +1820,10 @@ class MainActivity : ComponentActivity() {
             val opts = BitmapFactory.Options()
             opts.inMutable = true
             var s = 1
-            if (fm != null || enhance) {
+            if (enhance) {
+                val mw = maxWork()
+                while (maxOf(cw, ch) / (s * 2) >= mw) s *= 2
+            } else if (fm != null) {
                 while (maxOf(cw, ch) / s > 4200) s *= 2
             }
             opts.inSampleSize = s
@@ -1737,14 +1832,14 @@ class MainActivity : ComponentActivity() {
             pfd.close()
             if (region == null) return
             var bmp: Bitmap = region
-            if (enhance) bmp = enhanceBitmap(bmp)
-            if (fm != null) {
-                if (!bmp.isMutable) bmp = bmp.copy(Bitmap.Config.ARGB_8888, true)
-                applyFilterPixels(bmp, fm)
-            }
             val m = matrixFor(orient)
             if (m != null) {
                 bmp = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+            }
+            if (enhance) bmp = aiEnhance(bmp) { pct -> aiProgress(pct) }
+            if (fm != null) {
+                if (!bmp.isMutable) bmp = bmp.copy(Bitmap.Config.ARGB_8888, true)
+                applyFilterPixels(bmp, fm)
             }
             val bos = ByteArrayOutputStream()
             bmp.compress(Bitmap.CompressFormat.JPEG, jpegValue(), bos)
@@ -1956,8 +2051,8 @@ class MainActivity : ComponentActivity() {
 
     private fun enhanceToGallery(src: Uri): Uri? {
         return try {
-            val bmp0 = decodeForView(src, 4200) ?: return null
-            val bmp = enhanceBitmap(bmp0)
+            val bmp0 = decodeForView(src, 1200) ?: return null
+            val bmp = aiEnhance(bmp0) { pct -> aiProgress(pct) }
             val cv = ContentValues()
             cv.put(MediaStore.MediaColumns.DISPLAY_NAME, "IMG_" + stamp() + "_AI")
             cv.put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
@@ -1988,15 +2083,19 @@ class MainActivity : ComponentActivity() {
             return
         }
         enhancing = true
-        toast("AI enhance ho raha hai...")
+        toast("AI enhance ho raha hai, thoda ruko...")
         val src = cur.uri
-        ioExec.execute {
+        aiExec.execute {
             val saved = enhanceToGallery(src)
             if (saved != null) loadItems()
             runOnUiThread {
                 enhancing = false
+                if (recording == null && !bursting) recTimer.visibility = View.GONE
                 if (saved == null) {
                     toast("Enhance nahi ho paya")
+                    if (viewer.visibility == View.VISIBLE && items.isNotEmpty()) {
+                        showItem(viewIndex.coerceIn(0, items.size - 1))
+                    }
                 } else {
                     toast("Enhanced photo gallery mein save ho gayi")
                     lastUri = saved
@@ -2123,6 +2222,186 @@ class MainActivity : ComponentActivity() {
                 else -> {}
             }
         }
+    }
+}
+
+// Runs the Real-ESRGAN TFLite model from assets/esrgan.tflite, tile by tile
+class SuperRes(private val ctx: Context) {
+    private var interp: Interpreter? = null
+    private var tileW = 128
+    private var tileH = 128
+    private var outW = 512
+    private var outH = 512
+    private var scale = 4
+    private var nchwIn = false
+    private var nchwOut = false
+    private var inBuf: ByteBuffer? = null
+    private var outBuf: ByteBuffer? = null
+    private var inFloats = FloatArray(0)
+    private var outFloats = FloatArray(0)
+    private var outMul = 255f
+    var failed = false
+    var failMsg = ""
+
+    fun describe(): String =
+        "in " + tileW + "x" + tileH + (if (nchwIn) " NCHW" else " NHWC") +
+            ", out " + outW + "x" + outH + " (x" + scale + ")"
+
+    fun load(): Boolean {
+        if (interp != null) return true
+        if (failed) return false
+        try {
+            val bytes = ctx.assets.open("esrgan.tflite").use { it.readBytes() }
+            val mb = ByteBuffer.allocateDirect(bytes.size).order(ByteOrder.nativeOrder())
+            mb.put(bytes)
+            mb.rewind()
+            val o = Interpreter.Options()
+            o.setNumThreads(minOf(4, maxOf(1, Runtime.getRuntime().availableProcessors())))
+            val ip = Interpreter(mb, o)
+            val ish = ip.getInputTensor(0).shape()
+            val osh = ip.getOutputTensor(0).shape()
+            if (ish.size != 4 || osh.size != 4) {
+                throw IllegalStateException("shape " + ish.size + "/" + osh.size)
+            }
+            if (ip.getInputTensor(0).dataType() != DataType.FLOAT32 ||
+                ip.getOutputTensor(0).dataType() != DataType.FLOAT32
+            ) {
+                throw IllegalStateException("model float nahi hai")
+            }
+            nchwIn = ish[1] == 3 && ish[3] != 3
+            nchwOut = osh[1] == 3 && osh[3] != 3
+            tileH = if (nchwIn) ish[2] else ish[1]
+            tileW = if (nchwIn) ish[3] else ish[2]
+            outH = if (nchwOut) osh[2] else osh[1]
+            outW = if (nchwOut) osh[3] else osh[2]
+            scale = outW / tileW
+            if (scale < 1 || outH != tileH * scale || tileW <= 20) {
+                throw IllegalStateException("size " + tileW + "->" + outW)
+            }
+            inBuf = ByteBuffer.allocateDirect(tileW * tileH * 3 * 4).order(ByteOrder.nativeOrder())
+            outBuf = ByteBuffer.allocateDirect(outW * outH * 3 * 4).order(ByteOrder.nativeOrder())
+            inFloats = FloatArray(tileW * tileH * 3)
+            outFloats = FloatArray(outW * outH * 3)
+            interp = ip
+            return true
+        } catch (t: Throwable) {
+            failed = true
+            failMsg = t.javaClass.simpleName + ": " + (t.message ?: "")
+            return false
+        }
+    }
+
+    private fun cl(v: Float): Int =
+        if (v < 0f) 0 else if (v > 255f) 255 else (v + 0.5f).toInt()
+
+    fun upscale(src: Bitmap, progress: (Int) -> Unit): Bitmap? {
+        val ip = interp ?: return null
+        val ib = inBuf ?: return null
+        val ob = outBuf ?: return null
+        val of = outFloats
+        val w = src.width
+        val h = src.height
+        val px = IntArray(w * h)
+        src.getPixels(px, 0, w, 0, 0, w, h)
+        val out = Bitmap.createBitmap(w * scale, h * scale, Bitmap.Config.ARGB_8888)
+        val pad = 8
+        val vw = tileW - 2 * pad
+        val vh = tileH - 2 * pad
+        val nx = (w + vw - 1) / vw
+        val ny = (h + vh - 1) / vh
+        val total = nx * ny
+        val plane = tileW * tileH
+        val oplane = outW * outH
+        var done = 0
+        var rangeChecked = false
+        for (ty in 0 until ny) {
+            for (tx in 0 until nx) {
+                val x0 = tx * vw
+                val y0 = ty * vh
+                for (yy in 0 until tileH) {
+                    var sy = y0 - pad + yy
+                    if (sy < 0) sy = 0 else if (sy >= h) sy = h - 1
+                    for (xx in 0 until tileW) {
+                        var sx = x0 - pad + xx
+                        if (sx < 0) sx = 0 else if (sx >= w) sx = w - 1
+                        val c = px[sy * w + sx]
+                        val r = ((c shr 16) and 0xFF) / 255f
+                        val g = ((c shr 8) and 0xFF) / 255f
+                        val b = (c and 0xFF) / 255f
+                        if (nchwIn) {
+                            val p = yy * tileW + xx
+                            inFloats[p] = r
+                            inFloats[plane + p] = g
+                            inFloats[2 * plane + p] = b
+                        } else {
+                            val p = (yy * tileW + xx) * 3
+                            inFloats[p] = r
+                            inFloats[p + 1] = g
+                            inFloats[p + 2] = b
+                        }
+                    }
+                }
+                ib.rewind()
+                ib.asFloatBuffer().put(inFloats)
+                ob.rewind()
+                ip.run(ib, ob)
+                ob.rewind()
+                ob.asFloatBuffer().get(of)
+                if (!rangeChecked) {
+                    rangeChecked = true
+                    var mx = 0f
+                    var i = 0
+                    while (i < of.size) {
+                        if (of[i] > mx) mx = of[i]
+                        i += 7
+                    }
+                    outMul = if (mx > 2f) 1f else 255f
+                }
+                val rw = minOf(vw, w - x0) * scale
+                val rh = minOf(vh, h - y0) * scale
+                val line = IntArray(rw * rh)
+                val ox0 = pad * scale
+                val oy0 = pad * scale
+                var k = 0
+                for (oy in 0 until rh) {
+                    for (ox in 0 until rw) {
+                        val tx2 = ox0 + ox
+                        val ty2 = oy0 + oy
+                        val r: Float
+                        val g: Float
+                        val b: Float
+                        if (nchwOut) {
+                            val i2 = ty2 * outW + tx2
+                            r = of[i2]
+                            g = of[oplane + i2]
+                            b = of[2 * oplane + i2]
+                        } else {
+                            val i2 = (ty2 * outW + tx2) * 3
+                            r = of[i2]
+                            g = of[i2 + 1]
+                            b = of[i2 + 2]
+                        }
+                        line[k++] = -16777216 or
+                            (cl(r * outMul) shl 16) or
+                            (cl(g * outMul) shl 8) or
+                            cl(b * outMul)
+                    }
+                }
+                out.setPixels(line, 0, rw, x0 * scale, y0 * scale, rw, rh)
+                done++
+                progress(done * 100 / total)
+            }
+        }
+        return out
+    }
+
+    fun close() {
+        try {
+            interp?.close()
+        } catch (t: Throwable) {
+            // ignore
+        }
+        interp = null
     }
 }
 
