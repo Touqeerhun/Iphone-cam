@@ -39,4 +39,5 @@ dependencies {
     implementation("androidx.core:core-ktx:1.12.0")
     implementation("androidx.activity:activity-ktx:1.8.2")
     implementation("androidx.exifinterface:exifinterface:1.3.7")
+    implementation("org.tensorflow:tensorflow-lite:2.16.1")
 }
